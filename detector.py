@@ -315,11 +315,11 @@ class Detector:
             h_h_est = b_h * 0.15
 
             head_x = bcx
-            head_y = by1 - h_h_est * 0.50
+            head_y = by1 + h_h_est * 0.50  # 🟢 修正：加号，将估算头部中心移入边界框内（YOLO 检测的身体/人物框顶端 by1 已包含头部）
             neck_x = bcx
-            neck_y = by1 + b_h * 0.03
+            neck_y = by1 + h_h_est * 1.20  # 🟢 修正：比例对齐，使其与有头有身体配对时的生理位置比例一致
             chest_x = bcx
-            chest_y = by1 + b_h * 0.12
+            chest_y = by1 + h_h_est * 1.95  # 🟢 修正：比例对齐，使其与有头有身体配对时的生理位置比例一致
 
             targets.append({
                 "bbox": (int(bx1), int(by1), int(bx2), int(by2)),
