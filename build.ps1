@@ -78,14 +78,10 @@ echo   Starting System Monitor (Nuitka C++ Compiled)...
 echo ===================================================
 echo.
 
-:: 3. Directly run the correct absolute Python environment to load C++ dlls without PATH issues.
-"E:\Python\anaconda3\envs\yolo8-demo\python.exe" main.py
-
-if %errorLevel% neq 0 (
-    echo.
-    echo [Error] Program exited with error code: %errorLevel%
-    pause
-)
+:: 3. Run pythonw.exe in the background to completely hide and eliminate the black console window.
+:: The CMD launcher terminal will close itself instantly after starting the silent process!
+start "" "E:\Python\anaconda3\envs\yolo8-demo\pythonw.exe" main.py
+exit
 '@
     $bat_content | Out-File -FilePath .\build\start_aimbot.bat -Encoding Default
 
