@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QTextEdit,
 )
-from PySide6.QtCore import Qt, QTimer, QEvent, Signal, QObject
+from PySide6.QtCore import Qt, QTimer, QEvent, Signal, QObject, QThread
 from PySide6.QtGui import QImage, QPixmap
 
 import config
@@ -195,6 +195,60 @@ class _LogBridge(QObject):
     log_signal = Signal(str)
 
 
+class KeyPollingThread(QThread):
+    def __init__(self, parent_window):
+        super().__init__()
+        self.parent_window = parent_window
+        self.running = False
+
+    def run(self):
+        self.running = True
+        while self.running:
+            try:
+                key_detect = getattr(config, "KEY_DETECT_MODE", "box")
+                key = config.AIM_TRIGGER_KEY
+                is_mouse_trigger = key in ["right_mouse", "xbutton1", "xbutton2", "xbutton"]
+                
+                # 判断是否应当轮询盒子上的键鼠状态
+                should_poll = (
+                    config.MOUSE_MODE == "kmbox_net"
+                    and (key_detect == "box" or (key_detect == "only_mouse" and is_mouse_trigger))
+                    and self.parent_window.mover._kmbox_net_ready
+                )
+
+                if should_poll:
+                    import kmNet
+                    pressed = False
+                    
+                    if key == "right_mouse":
+                        pressed = bool(kmNet.isdown_right() == 1)
+                    elif key == "ctrl":
+                        pressed = bool(kmNet.isdown_keyboard(224) == 1)
+                    elif key == "shift":
+                        pressed = bool(kmNet.isdown_keyboard(225) == 1)
+                    elif key == "alt":
+                        pressed = bool(kmNet.isdown_keyboard(226) == 1)
+                    elif key == "xbutton1":
+                        pressed = bool(kmNet.isdown_side1() == 1)
+                    elif key == "xbutton2":
+                        pressed = bool(kmNet.isdown_side2() == 1)
+                    elif key == "xbutton":
+                        pressed = bool(kmNet.isdown_side1() == 1 or kmNet.isdown_side2() == 1)
+                        
+                    self.parent_window.box_key_pressed = pressed
+                else:
+                    self.parent_window.box_key_pressed = False
+            except Exception:
+                self.parent_window.box_key_pressed = False
+            
+            # 限制轮询频率为 50Hz (每 20ms 查询一次)
+            time.sleep(0.02)
+
+    def stop(self):
+        self.running = False
+        self.wait()
+
+
 class SoundAlertManager:
     def __init__(self):
         self.enabled = False
@@ -269,6 +323,9 @@ class AimWindow(QMainWindow):
         self.mover = MouseController()
         self.sound_manager = SoundAlertManager()
         self.sound_manager.enabled = config.SOUND_ALERT
+
+        self.box_key_pressed = False
+        self.key_poller = KeyPollingThread(self)
 
         self.running = False
         self.lock = threading.Lock()
@@ -494,6 +551,18 @@ class AimWindow(QMainWindow):
         mac_row.addWidget(QLabel("MAC"))
         mac_row.addWidget(self.edit_mac)
         km_net_layout.addLayout(mac_row)
+
+        key_detect_row = QHBoxLayout()
+        self.combo_key_detect = QComboBox()
+        self.combo_key_detect.addItems(["本地键鼠", "双插 (键盘鼠标均接盒子)", "单插 (仅鼠标接盒子)"])
+        key_detect_map = {"host": 0, "box": 1, "only_mouse": 2}
+        self.combo_key_detect.setCurrentIndex(
+            key_detect_map.get(getattr(config, "KEY_DETECT_MODE", "box"), 1)
+        )
+        key_detect_row.addWidget(QLabel("按键检测"))
+        key_detect_row.addWidget(self.combo_key_detect)
+        km_net_layout.addLayout(key_detect_row)
+
         mouse_layout.addWidget(self.kmbox_net_widget)
 
         self.kmbox_serial_widget = QWidget()
@@ -591,6 +660,7 @@ class AimWindow(QMainWindow):
         )
         self.chk_perf.toggled.connect(lambda v: setattr(config, "SHOW_PERF", v))
         self.chk_sound.toggled.connect(self._on_sound_alert_toggled)
+        self.combo_key_detect.currentIndexChanged.connect(self._on_key_detect_changed)
 
     def _on_log(self, line):
         self.log_lines.append(line)
@@ -667,10 +737,12 @@ class AimWindow(QMainWindow):
         self.lbl_status.setStyleSheet(
             "color: #10b981; font-size: 11px; font-weight: bold;"
         )
+        self.key_poller.start()
         threading.Thread(target=self._detect_loop, daemon=True).start()
 
     def _stop(self):
         self.running = False
+        self.key_poller.stop()
         self.capture.close()
         self.mover.close()
         self.btn_toggle.setText("▶  开始")
@@ -804,9 +876,9 @@ class AimWindow(QMainWindow):
                                 t_w, t_h = self.locked_target_size
                                 target_to_track = {
                                     "center": (int(ecx), int(ecy)),
-                                    "head": (int(ecx), int(ecy)),
-                                    "neck": (int(ecx), int(ecy + t_h * 0.20)),
-                                    "chest": (int(ecx), int(ecy + t_h * 0.95)),
+                                    "head": (int(ecx), int(ecy - t_h * 0.425)),
+                                    "neck": (int(ecx), int(ecy - t_h * 0.32)),
+                                    "chest": (int(ecx), int(ecy - t_h * 0.2075)),
                                     "bbox": (
                                         int(ecx - t_w / 2),
                                         int(ecy - t_h / 2),
@@ -902,36 +974,54 @@ class AimWindow(QMainWindow):
                             self.dispersal_y = random.normalvariate(0.0, t_h * 0.035)
                             self.is_new_lock_session = False
 
-                        pred_dx = (
-                            self.target_vel_x * 0.015 if not is_extrapolated else 0.0
-                        )
-                        pred_dy = (
-                            self.target_vel_y * 0.015 if not is_extrapolated else 0.0
-                        )
+                        # 🟢 动态运动前置量补偿（Lead Compensation）：根据实际检测帧率动态估算延迟前瞻时间
+                        # 延迟前瞻时间 = 1 / 检测帧率 (YOLO推理延迟) + 0.012秒 (物理驱动发送+硬件延迟)
+                        current_det_fps = max(30, self.detect_fps)
+                        lead_time = (1.0 / current_det_fps) + 0.012
+                        
+                        # 限制极值，防止突变
+                        lead_time = max(0.020, min(0.055, lead_time))
+
+                        # 对速度采用一阶低通滤波，过滤高频 YOLO 检测抖动
+                        if not hasattr(self, "_smoothed_vel_x"):
+                            self._smoothed_vel_x = 0.0
+                            self._smoothed_vel_y = 0.0
+                        self._smoothed_vel_x = 0.8 * self._smoothed_vel_x + 0.2 * self.target_vel_x
+                        self._smoothed_vel_y = 0.8 * self._smoothed_vel_y + 0.2 * self.target_vel_y
+
+                        # 根据平滑后的速度进行高精度物理前瞻量映射
+                        pred_dx = self._smoothed_vel_x * lead_time if not is_extrapolated else 0.0
+                        pred_dy = self._smoothed_vel_y * lead_time if not is_extrapolated else 0.0
 
                         aim_part = getattr(config, "AIM_PART", "head")
                         aim_pt = target_to_track.get(aim_part, target_to_track["head"])
 
+                        raw_dist_x = aim_pt[0] - (self.detector.detect_size // 2)
+                        raw_dist_y = aim_pt[1] - (self.detector.detect_size // 2)
+                        raw_dist = math.sqrt(raw_dist_x**2 + raw_dist_y**2)
+
+                        # 🟢 修正：在超远距离/极近瞄准点时，对人工慢漂移幅度进行小幅动态收缩，防止在 1 像素误差内与自瞄运动发生方向对冲
+                        drift_multiplier = 0.2 if raw_dist < 5.0 else 1.0
                         raw_dx = (
-                            aim_pt[0] + pred_dx + self.dispersal_x + self.drift_x
+                            aim_pt[0] + pred_dx + self.dispersal_x + self.drift_x * drift_multiplier
                         ) - (self.detector.detect_size // 2)
                         raw_dy = (
-                            aim_pt[1] + pred_dy + self.dispersal_y + self.drift_y
+                            aim_pt[1] + pred_dy + self.dispersal_y + self.drift_y * drift_multiplier
                         ) - (self.detector.detect_size // 2)
                         distance = math.sqrt(raw_dx**2 + raw_dy**2)
 
-                        if distance <= 1.2:
+                        # 🟢 自适应动态死区：目标越远/越小，允许的死区越小，以实现超远距离下的高精度“磁性”吸附锁死；同时避免近距离抖动。
+                        dynamic_deadzone = max(0.2, min(1.2, t_w * 0.04))
+                        if distance <= dynamic_deadzone:
                             self.mover.pid_x.reset()
                             self.mover.pid_y.reset()
                         else:
                             # 🟢 帧率利用率极限优化：消除多余的强制休眠，直接贴合 YOLO 自然推理帧率，实现全速、高频的无缝跟枪
                             if now - last_move_time > 0.003:
-                                sigmoid_factor = 0.65 + 0.35 * (distance**2) / (
-                                    distance**2 + 144.0
-                                )
+                                # 🟢 极致跟枪：直接使用线性偏差输入，配合后台自适应增益提升运动跟踪跟手性
                                 self.mover.move(
-                                    raw_dx * sigmoid_factor,
-                                    raw_dy * sigmoid_factor,
+                                    raw_dx,
+                                    raw_dy,
                                     target_w=t_w,
                                 )
                                 last_move_time = now
@@ -944,7 +1034,10 @@ class AimWindow(QMainWindow):
                         self.mover.pid_y.reset()
                         self.pid_active = False
 
-                if config.SHOW_PREVIEW and (now - last_preview_time > 0.033):
+                # 🟢 抢占式降频：当按下自瞄触发键时，为了将所有 CPU 算力和线程时间片全力倾斜给自瞄运动，
+                # 将预览图传刷新帧率降到 10Hz（100ms 一帧），平时无按键时恢复 30Hz（33ms 一帧）高品质预览。
+                preview_interval = 0.100 if self.pid_active else 0.033
+                if config.SHOW_PREVIEW and (now - last_preview_time > preview_interval):
                     self.frame_ready.emit(crop.copy(), list(targets))
                     last_preview_time = now
             except Exception as e:
@@ -978,45 +1071,72 @@ class AimWindow(QMainWindow):
                 return False
 
         if config.MOUSE_MODE == "kmbox_net" and self.mover._kmbox_net_ready:
-            try:
-                import kmNet
+            key_detect = getattr(config, "KEY_DETECT_MODE", "box")
+            key = config.AIM_TRIGGER_KEY
+            is_mouse_trigger = key in ["right_mouse", "xbutton1", "xbutton2", "xbutton"]
+            
+            # 判断此按键是否需要通过盒子进行检测
+            check_on_box = (key_detect == "box") or (key_detect == "only_mouse" and is_mouse_trigger)
 
-                key = config.AIM_TRIGGER_KEY
+            if check_on_box:
+                try:
+                    host_pressed = False
+                    if win32api is not None:
+                        if key == "right_mouse":
+                            host_pressed = bool(win32api.GetAsyncKeyState(0x02) & 0x8000)
+                        elif key == "ctrl":
+                            host_pressed = bool(win32api.GetAsyncKeyState(0x11) & 0x8000)
+                        elif key == "shift":
+                            host_pressed = bool(win32api.GetAsyncKeyState(0x10) & 0x8000)
+                        elif key == "alt":
+                            host_pressed = bool(win32api.GetAsyncKeyState(0x12) & 0x8000)
+                        elif key == "xbutton1":
+                            host_pressed = bool(win32api.GetAsyncKeyState(0x05) & 0x8000)
+                        elif key == "xbutton2":
+                            host_pressed = bool(win32api.GetAsyncKeyState(0x06) & 0x8000)
+                        elif key == "xbutton":
+                            host_pressed = bool(
+                                win32api.GetAsyncKeyState(0x05) & 0x8000
+                                or win32api.GetAsyncKeyState(0x06) & 0x8000
+                            )
+
+                    # 物理防错插双重核验逻辑
+                    if host_pressed and not self.box_key_pressed:
+                        if not hasattr(self, "_misplug_grace"):
+                            self._misplug_grace = 0
+                        self._misplug_grace += 1
+                        if self._misplug_grace > 5:
+                            self._handle_misplug(
+                                "按键设备", "按键信号发自【电脑主机】，而非物理盒子接口！"
+                            )
+                            return False
+                    else:
+                        self._misplug_grace = 0
+
+                    return self.box_key_pressed
+                except Exception:
+                    pass
+            else:
+                # 本地键盘鼠标检测
+                if win32api is None:
+                    return False
                 if key == "right_mouse":
-                    if (
-                        win32api is not None
-                        and bool(win32api.GetAsyncKeyState(0x02) & 0x8000)
-                        and not bool(kmNet.isdown(2))
-                    ):
-                        self._handle_misplug(
-                            "鼠标", "右键按键信号发自【电脑主机】，而非物理盒子接口！"
-                        )
-                        return False
-                    return bool(kmNet.isdown(2))
+                    return bool(win32api.GetAsyncKeyState(0x02) & 0x8000)
                 elif key == "ctrl":
-                    if (
-                        win32api is not None
-                        and bool(win32api.GetAsyncKeyState(0x11) & 0x8000)
-                        and not bool(kmNet.isdown_keyboard(224))
-                    ):
-                        self._handle_misplug(
-                            "键盘",
-                            "键盘 Ctrl 信号发自【电脑主机】，说明键盘被错插到了主机上。",
-                        )
-                        return False
-                    return bool(kmNet.isdown_keyboard(224))
+                    return bool(win32api.GetAsyncKeyState(0x11) & 0x8000)
                 elif key == "shift":
-                    return bool(kmNet.isdown_keyboard(225))
+                    return bool(win32api.GetAsyncKeyState(0x10) & 0x8000)
                 elif key == "alt":
-                    return bool(kmNet.isdown_keyboard(226))
+                    return bool(win32api.GetAsyncKeyState(0x12) & 0x8000)
                 elif key == "xbutton1":
-                    return bool(kmNet.isdown(4))
+                    return bool(win32api.GetAsyncKeyState(0x05) & 0x8000)
                 elif key == "xbutton2":
-                    return bool(kmNet.isdown(5))
+                    return bool(win32api.GetAsyncKeyState(0x06) & 0x8000)
                 elif key == "xbutton":
-                    return bool(kmNet.isdown(4) or kmNet.isdown(5))
-            except Exception:
-                pass
+                    return bool(
+                        win32api.GetAsyncKeyState(0x05) & 0x8000
+                        or win32api.GetAsyncKeyState(0x06) & 0x8000
+                    )
 
         if win32api is None or win32con is None:
             return False
@@ -1198,6 +1318,10 @@ class AimWindow(QMainWindow):
             }
             config.TARGET_CLASSES = class_map.get(config.TARGET_MODE, [0, 1])
 
+    def _on_key_detect_changed(self, idx):
+        modes = ["host", "box", "only_mouse"]
+        config.KEY_DETECT_MODE = modes[idx] if idx < len(modes) else "box"
+
     def _on_save_config(self):
         trigger_keys = ["right_mouse", "ctrl", "shift", "alt", "xbutton1", "xbutton2"]
         if self.combo_trigger.currentIndex() < len(trigger_keys):
@@ -1208,6 +1332,9 @@ class AimWindow(QMainWindow):
             
         self._update_classes_and_mode()
         
+        detect_modes = ["host", "box", "only_mouse"]
+        idx = self.combo_key_detect.currentIndex()
+        config.KEY_DETECT_MODE = detect_modes[idx] if 0 <= idx < len(detect_modes) else "box"
         config.MODEL_PATH = self.edit_model.text()
         config.KMBOX_IP = self.edit_ip.text()
         config.KMBOX_PORT = self.edit_port.text()

@@ -1,0 +1,64 @@
+<?xml version='1.0' encoding='utf8'?>
+<nuitka-compilation-report nuitka_version="4.1.1" nuitka_commercial_version="not installed" mode="module" completion="error exit message (1)" exit_message="Failed unexpectedly in Scons C backend compilation.">
+  <scons_environment c_compiler="MinGW64" the_cc_name="gcc" the_compiler="gcc" />
+  <module name="detector" kind="CompiledPythonModule" usage="root_module" reason="Root module" source_path="${cwd}\detector.py">
+    <optimization-time pass="1" time="0.2969" micro_passes="6" max_branch_merge="56" merged_total="2745" />
+    <optimization-time pass="2" time="0.0312" micro_passes="1" max_branch_merge="56" merged_total="457" />
+    <code-generation-time time="0.0781" />
+    <module_usages>
+      <module_usage name="os" finding="excluded" line="1" exclusion_reason="Not following into stdlib unless standalone or requested to follow into stdlib." />
+      <module_usage name="torch" finding="absolute" line="5" />
+      <module_usage name="cv2" finding="absolute" line="6" />
+      <module_usage name="numpy" finding="absolute" line="7" />
+      <module_usage name="config" finding="absolute" line="8" />
+      <module_usage name="ultralytics" finding="absolute" line="46" />
+      <module_usage name="ultralytics.YOLO" finding="not-found" line="46" />
+    </module_usages>
+  </module>
+  <performance>
+    <memory_usage name="after_launch" value="36761600" />
+    <memory_usage name="before_c_code_generation" value="701734912" />
+    <memory_usage name="before_running_scons" value="702738432" />
+  </performance>
+  <data_composer blob_size="4751" total="306">
+    <module_data filename="__bytecode.const" blob_name=".bytecode" blob_size="3" input_size="0" />
+    <module_data filename="__constants.const" blob_name="" blob_size="832" input_size="2095" />
+    <module_data filename="module.detector.const" blob_name="detector" blob_size="3884" input_size="6239" />
+  </data_composer>
+  <performance-totals>
+    <optimization-time pass="1" time="0.2969" module_count="1" />
+    <optimization-time pass="2" time="0.0312" module_count="1" />
+    <optimization-time pass="all" time="0.3281" module_count="1" />
+    <code-generation-time time="0.0781" module_count="1" />
+  </performance-totals>
+  <python_binary filename="${cwd}\build\detector.cp310-win_amd64.pyd" backend_resource_mode="coff_obj" reproducible="no" size="507392" />
+  <command_line>
+    <option value="--module" />
+    <option value="--show-progress" />
+    <option value="--output-dir=build" />
+    <option value="detector.py" />
+  </command_line>
+  <plugins>
+    <plugin name="anti-bloat" user_enabled="no" />
+    <plugin name="gi" user_enabled="no" />
+    <plugin name="implicit-imports" user_enabled="no" />
+    <plugin name="options-nanny" user_enabled="no" />
+    <plugin name="pkg-resources" user_enabled="no" />
+    <plugin name="transformers" user_enabled="no" />
+  </plugins>
+  <distributions />
+  <python python_exe="${sys.prefix}\python.exe" python_flavor="Anaconda Python" python_version="3.10.19" os_name="Windows" os_release="11" arch_name="x86_64" filesystem_encoding="utf-8">
+    <search_path>
+      <path value="${cwd}" />
+      <path value="${sys.prefix}\DLLs" />
+      <path value="${sys.prefix}\lib" />
+      <path value="${sys.prefix}" />
+      <path value="${sys.prefix}\lib\site-packages" />
+      <path value="${sys.prefix}\lib\site-packages\win32" />
+      <path value="${sys.prefix}\lib\site-packages\win32\lib" />
+      <path value="${sys.prefix}\lib\site-packages\Pythonwin" />
+      <path value="${sys.prefix}\lib\site-packages\setuptools\_vendor" />
+    </search_path>
+  </python>
+  <output run_filename="${cwd}\build\detector.cp310-win_amd64.pyd" />
+</nuitka-compilation-report>

@@ -46,7 +46,7 @@ class PythonAdaptivePID:
         self.midpoint = 0.1
         self.min_data = 2
         self.error_tol = 3
-        self.smooth_factor = 0.6  # 全局平滑因子
+        self.smooth_factor = 0.45  # 全局平滑因子 (重写拉枪曲线，提供极佳的磁性吸附跟手性)
 
     def update(self, error, dt, target_w=80, img_size=2560.0):
         # 1. 采用一阶低通滤波平滑 dt 变化，彻底消除多线程线程调度抖动引起的 D 项（微分）震颤
@@ -124,9 +124,9 @@ class MouseController:
         self._kmbox_serial_conn = None
         self._kmbox_net_ready = False
 
-        # 🟢 极速优化：提升 Kp 以获得更强的磁性锁定，调高 Kd 并通过平滑 dt 让刹车更平稳
-        self.pid_x = PythonAdaptivePID(0.28, 0.0, 0.005)
-        self.pid_y = PythonAdaptivePID(0.28, 0.0, 0.005)
+        # 🟢 极致优化：调整 Kp 提升平稳锁定，清零 Kd 彻底消除由于高频检测框抖动带来的阻尼感
+        self.pid_x = PythonAdaptivePID(0.24, 0.0, 0.0)
+        self.pid_y = PythonAdaptivePID(0.24, 0.0, 0.0)
         self.last_pid_time = time.time()
 
         self.ou_x = OUNoise(theta=0.25, mu=0.0, sigma=0.08)
@@ -183,22 +183,37 @@ class MouseController:
         step_x = self.pid_x.update(dx, dt, target_w=target_w)
         step_y = self.pid_y.update(dy, dt, target_w=target_w)
 
-        # 2. 根据用户设定的平滑系数与自适应远距离精度增强系数（Precision Boost）计算物理位移。
-        # 当目标在屏幕上较小或较远（target_w 较小）时，极其微小的像素偏差对目标而言已经是巨大的相对位置漂移。
-        # 如果不加补偿，小偏差带来的微小位移（如 0.2 像素）会被整形截断导致鼠标停滞在目标外围死区，产生“稳态误差”（瞄不准）。
-        # 引入动态补偿机制：目标越小/越远，成反比平滑提升微移动增益，确保在远距离依然拥有极致细腻、准确锁死准心中心的能力！
+        # 2. 根据用户设定的平滑系数与自适应远距离精度平滑系数（Precision Boost）计算物理位移。
+        # 🟢 修正：自适应远距离精度衰减/平滑，防止在超远距离（target_w较小，如 scoped 状态下）由于鼠标硬件最小整步（mickey）限制导致的越界和剧烈震颤。
+        # 远距离小目标需要极其微弱细碎的调整，因此对于小目标应当降低控制增益，依靠浮点残差累积器（residual）实现超平滑的缓步锁定，彻底杜绝震颤死循环！
         precision_boost = 1.0
         if target_w < 60:
-            # 增益平滑过渡：从宽度 60（不增强）到宽度 12（增强 2.2 倍）
-            precision_boost = 1.0 + 1.2 * (60 - max(12, target_w)) / 48.0
+            # 目标越小，平滑度因子衰减越低（从宽度 60（无衰减 1.0）到宽度 12（衰减至 0.45 倍））
+            precision_boost = 0.45 + 0.55 * (max(12, target_w) - 12) / 48.0
 
-        move_x = step_x * self.smooth * 2.8 * precision_boost
-        move_y = step_y * self.smooth * 2.8 * precision_boost
+        # 🟢 自适应跟枪增益 (Adaptive Tracking Gain)
+        # 根据当前偏差距离 (dist) 与移动速度 (speed_factor) 动态调节控制增益：
+        # 当目标快速移动或有较大偏差时，最高提升增益至 1.35 倍以确保“牢牢吸住、紧紧咬枪”；
+        # 当目标接近锁死状态时，增益收缩至 0.75 倍以确保“极致稳定防抖、不碎步抽搐”。
+        dist_factor = math.sqrt(dx**2 + dy**2)
+        speed_factor = math.sqrt(step_x**2 + step_y**2)
+        excitation = dist_factor + speed_factor * 1.5
+        
+        # 动态增益系数 (在 0.75 到 1.35 之间平滑变化)
+        gain_scale = 0.75 + 0.60 * (excitation**2) / (excitation**2 + 100.0)
+        active_smooth = self.smooth * gain_scale
+
+        move_x = step_x * active_smooth * 2.8 * precision_boost
+        move_y = step_y * active_smooth * 2.8 * precision_boost
 
         dist = math.sqrt(dx**2 + dy**2)
 
-        # 3. 生理性微颤（OU噪声）的幅度在接近目标时进行适当衰减，避免终点产生微小高频抽动
-        jitter_scale = 0.06 if dist < 6.0 else 0.35
+        # 3. 🟢 微动状态自动去噪：偏差极小时降低人工噪声干扰，防小碎步；大位移时保留以保证混淆性
+        if dist < 4.0:
+            jitter_scale = 0.01  # 极小噪声，保障亚像素轨迹的连续性
+        else:
+            jitter_scale = 0.08 if dist < 12.0 else 0.35
+
         jitter_x = self.ou_x.update() * jitter_scale
         jitter_y = self.ou_y.update() * jitter_scale
         move_x += jitter_x
@@ -208,8 +223,19 @@ class MouseController:
         total_move_x = move_x + self.residual_x
         total_move_y = move_y + self.residual_y
 
-        final_move_x = int(total_move_x)
-        final_move_y = int(total_move_y)
+        # 5. 🟢 随机概率四舍五入 (Stochastic Rounding) 彻底消灭整型截断导致的电控脉冲感
+        def stochastic_round(val):
+            fractional, integer = math.modf(val)
+            if fractional == 0.0:
+                return int(integer)
+            prob = abs(fractional)
+            sign = 1.0 if val >= 0 else -1.0
+            if random.random() < prob:
+                return int(integer + sign)
+            return int(integer)
+
+        final_move_x = stochastic_round(total_move_x)
+        final_move_y = stochastic_round(total_move_y)
 
         self.residual_x = total_move_x - final_move_x
         self.residual_y = total_move_y - final_move_y
@@ -217,10 +243,7 @@ class MouseController:
         if final_move_x == 0 and final_move_y == 0:
             return
 
-        # 5. 🟢 彻底废除占用 CPU 100% 盲等且阻塞 Python GIL 的同步微步 sleep 循环！
-        # 代之以跨帧动态限速策略（Speed Capping）：当位移超过阀值时，限制单帧最大输出。
-        # 由于检测和控制主循环运行于 ~120Hz 极限帧率，限速会自动将位移平滑摊分到相邻 2-3 帧内完成。
-        # 从而以 0ms 零阻塞时间维持纯天然、极致平滑的拉枪滑行，彻底消灭屏幕抖动与卡顿！
+        # 6. 🟢 二阶渐进式软限速 (Soft Speed Limiter) 消除大拉枪顿挫
         abs_x = abs(final_move_x)
         abs_y = abs(final_move_y)
         max_val = max(abs_x, abs_y)
@@ -228,12 +251,13 @@ class MouseController:
         # 设定单帧的最大位移阀值，在近距离和远距离时动态分配
         max_limit = 12.0 if dist < 30.0 else 24.0
         if max_val > max_limit:
-            scale = max_limit / max_val
-            final_move_x = int(final_move_x * scale)
-            final_move_y = int(final_move_y * scale)
+            soft_scale = max_limit * math.atan(max_val / max_limit) / max_val
+            final_move_x = stochastic_round(final_move_x * soft_scale)
+            final_move_y = stochastic_round(final_move_y * soft_scale)
 
         # 0 阻塞直接发送物理移动指令，确保后台主线程 120 FPS 满负荷高频刷新
-        self._execute_move(final_move_x, final_move_y)
+        if final_move_x != 0 or final_move_y != 0:
+            self._execute_move(final_move_x, final_move_y)
 
     def click(self, button="left"):
         if self.mode == "mouse":
@@ -284,6 +308,11 @@ class MouseController:
             )
 
         self._kmbox_net_ready = True
+        try:
+            kmNet.monitor(1)
+        except Exception as me:
+            config.log(f"[Warning] KMBox 开启物理信号监控失败: {me}")
+
         config.log(
             "[Output] KMBox 硬件网络连接成功！已开启高隐蔽硬件级加密通讯通道 (enc_move)"
         )

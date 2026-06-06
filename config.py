@@ -45,6 +45,9 @@ SMOOTH_FACTOR = 0.3
 # 瞄准触发键: "right_mouse" / "ctrl" / "shift" / "alt" / "xbutton1" / "xbutton2"
 AIM_TRIGGER_KEY = "right_mouse"
 
+# 按键检测模式: "host" (本地键鼠) / "box" (盒子键鼠)
+KEY_DETECT_MODE = "box"
+
 # 瞄准部位: "head" / "neck" / "chest"
 AIM_PART = "head"
 
@@ -82,7 +85,7 @@ def save_config():
         "OBS_CAMERA_INDEX", "DETECT_REGION", "MODEL_PATH",
         "CONFIDENCE_THRESHOLD", "TARGET_CLASSES", "MOUSE_MODE",
         "KMBOX_IP", "KMBOX_PORT", "KMBOX_MAC", "KMBOX_SERIAL_PORT",
-        "SMOOTH_FACTOR", "AIM_TRIGGER_KEY", "AIM_PART",
+        "SMOOTH_FACTOR", "AIM_TRIGGER_KEY", "KEY_DETECT_MODE", "AIM_PART",
         "SHOW_PREVIEW", "SHOW_BBOX", "SHOW_CROSSHAIR",
         "SHOW_DETECT_REGION", "SHOW_PERF", "SOUND_ALERT",
         "SOUND_FILE", "MODEL_VERSION", "TARGET_MODE",

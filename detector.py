@@ -259,9 +259,9 @@ class Detector:
                     x2 = max(hx2, bx2)
                     y2 = max(hy2, by2)
                     
-                    # 绝对精准头部点
+                    # 绝对精准头部点 (向上微调 12% 头部高度，锁死眉心黄金点，防止偏下)
                     head_x = hcx
-                    head_y = hcy
+                    head_y = hcy - h_h * 0.12
                     
                     # 生理坐标修正
                     neck_x = hcx
@@ -315,7 +315,7 @@ class Detector:
             h_h_est = b_h * 0.15
 
             head_x = bcx
-            head_y = by1 + h_h_est * 0.50  # 🟢 修正：加号，将估算头部中心移入边界框内（YOLO 检测的身体/人物框顶端 by1 已包含头部）
+            head_y = by1 + h_h_est * 0.25  # 🟢 修正：将估算头部高度向上调整至 0.25，防止准心落在脖子/衣领偏下位置
             neck_x = bcx
             neck_y = by1 + h_h_est * 1.20  # 🟢 修正：比例对齐，使其与有头有身体配对时的生理位置比例一致
             chest_x = bcx

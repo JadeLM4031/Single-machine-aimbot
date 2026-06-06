@@ -63,11 +63,11 @@ class OBSCapture:
         )
         self.cap = self
 
-        # 5. 🟢 强行恢复 240 帧超高频双缓冲图传流（彻底榨干高刷显示器与显卡性能，解锁极致物理丝滑度！）
-        self._camera.start(target_fps=240, video_mode=True)
+        # 5. 改为 Immediate Grab 模式，不开启后台异步流，避免 GIL 竞争与内存堆积
+        # self._camera.start(target_fps=240, video_mode=True)
 
         config.log(
-            f"[Capture] 中心区域截取已启动 - 显示器 {self.camera_index} "
+            f"[Capture] 中心区域截取已启动 (直接抓取模式) - 显示器 {self.camera_index} "
             f"({full_w}x{full_h}) 截取中心 {size}x{size}"
         )
 
@@ -86,8 +86,8 @@ class OBSCapture:
         if self._camera is None:
             return None
 
-        # 🟢 优化点：使用最滚烫的、显卡缓冲区最新的那一帧，不等待，消灭不跟手感
-        raw_frame = self._camera.get_latest_frame()
+        # 🟢 极致优化：使用 Immediate 同步抓取，消灭由于后台缓冲带来的延迟和 CPU 抢占
+        raw_frame = self._camera.grab()
         return self._get_real_crop(raw_frame)
 
     def grab(self):
@@ -96,7 +96,7 @@ class OBSCapture:
     def retrieve(self):
         if self._camera is None:
             return False, None
-        raw_frame = self._camera.get_latest_frame()
+        raw_frame = self._camera.grab()
         if raw_frame is not None:
             return True, self._get_real_crop(raw_frame)
         return False, None
