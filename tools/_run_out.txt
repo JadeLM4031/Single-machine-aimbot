@@ -1,0 +1,5 @@
+[2026-12-05 17:47:28] [INFO] application constructed
+[2026-12-05 17:47:29] [INFO] detector loaded: sjz_bb_260305_v11s_320.onnx provider=DmlExecutionProvider ver=new classes=7 layout=v8
+[2026-12-05 17:47:29] [INFO] detector modes: 敌人(head/body), 队友(body), 小兵(body), 倒地(body), 靶场(head/body)
+[2026-12-05 17:47:29] [INFO] model prepare finished
+[2026-12-05 17:47:29] [INFO] window shown

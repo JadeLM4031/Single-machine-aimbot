@@ -1,3 +1,44 @@
+# 运行时产物
 __pycache__/
+*.pyc
+*.pyo
+
+# 用户配置（不要提交）
+config.json
+
+# 模型（体积大，不进仓库）
 models/
+*.pt
+*.onnx
+
+# 第三方驱动二进制
+kmNet*.pyd
+*.pyd
+
+# 打包产物
+dist/
 build/
+main.build/
+main.onefile-build/
+*.exe
+
+# torch 旧版备份：仅供对照，绝不打包
+legacy/
+
+# 调试与截图产物
+tools/_frames/
+tools/_vframes/
+tools/*.log
+tools/_probe_*.png
+docs/screenshots/*.png
+!docs/screenshots/.gitkeep
+_dbg_*.py
+_probe_*.py
+
+# Nuitka 崩溃报告（构建失败时生成，不是源码）
+nuitka-crash-report.xml
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

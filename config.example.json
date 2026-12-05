@@ -1,0 +1,43 @@
+{
+  "monitor": 0,
+  "capture_size": 320,
+  "model_path": "models/PUBGV8_5w.onnx",
+  "imgsz": 320,
+  "conf": 0.75,
+  "target_mode": "enemy",
+  "aim_part": "head",
+  "trigger_key": "right_mouse",
+  "fov": 120.0,
+  "smooth": 0.5,
+  "speed": 1.0,
+
+  "predict_enable": true,
+  "lead_ms": 30,
+  "lead_deadband": 12.0,
+  "max_lead_px": 28.0,
+  "predict_alpha": 0.25,
+
+  "aim_smooth": 1.0,
+  "aim_hold_px": 6.0,
+  "aim_smooth_skip_speed": 120.0,
+
+  "output_hz": 1000,
+  "output_tau_ms": 8.0,
+
+  "reaction_delay": true,
+  "reaction_ms_min": 40,
+  "reaction_ms_max": 80,
+  "engage_delay": true,
+  "engage_ms_min": 80,
+  "engage_ms_max": 140,
+  "engage_gain_min": 0.75,
+
+  "kmbox_ip": "192.168.2.168",
+  "kmbox_port": "64532",
+  "kmbox_uuid": "B7510C3D",
+  "preview": true,
+  "show_boxes": true,
+  "show_fov": true,
+  "output_mode": "kmbox",
+  "sim_trigger_always": false
+}

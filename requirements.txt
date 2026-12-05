@@ -1,4 +1,21 @@
+# 运行必需（Python 3.10 / 3.11，64 位）
+# 注意：kmNet.cp310-win_amd64.pyd 是 cp310 ABI，官方支持 Python 3.10。
+# 用 3.12+ 会 ImportError，打包时也必须用 3.10 的解释器。
+PySide6>=6.5.0
 opencv-python>=4.8.0
-ultralytics>=8.0.0
 numpy>=1.24.0
-pyserial>=3.5
+dxcam>=0.0.5
+
+# 推理：DirectML 版优先（不加载 CUDA，进程特征最小）
+onnxruntime-directml>=1.16.0
+# 无 DirectML 的机器回退到 CPU 版（二选一，不要同时装）
+# onnxruntime>=1.16.0
+
+# ---------------------------------------------------------------
+# 打包（可选，build.ps1 会检查）
+#   pip install nuitka ordered-set zstandard
+#
+# 仅用于把 .pt 导出成 .onnx，运行时不安装：
+#   pip install ultralytics torch
+# 导出后可以卸载，exe 里不含 torch。
+# ---------------------------------------------------------------
