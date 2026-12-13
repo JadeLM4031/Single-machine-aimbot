@@ -48,10 +48,14 @@ for label, names in CASES:
         if m.head_class is None and m.body_class is None:
             print(f"  ✗ 模式 {m.name} 没有任何类别")
             ok = False
-        # 部位必须与类别一致
-        if (m.head_class is not None) != ("head" in m.parts):
-            print(f"  ✗ 模式 {m.name} 部位与类别不一致")
-            ok = False
+        # 部位必须与类别一致。
+        # 例外：估算头（单类 person 模型）没有 head_class，
+        # 但 head 部位是合法可选的 —— 位置按人体比例推算。
+        has_head_part = "head" in m.parts
+        if has_head_part != (m.head_class is not None):
+            if not (has_head_part and getattr(m, "head_estimated", False)):
+                print(f"  ✗ 模式 {m.name} 部位与类别不一致")
+                ok = False
 
 # 关键断言
 print("\n" + "=" * 66)

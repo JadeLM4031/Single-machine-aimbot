@@ -47,6 +47,27 @@ def _fallback_spec(kind: str) -> ModelSpec:
     )
 
 
+def _infer_names_from_nc(nc: int) -> Dict[int, str]:
+    """模型没写 names 元数据时，按类别数推断类别名。
+
+    只处理能确定含义的情况，其余返回空 dict 交给上层兜底：
+
+        nc == 1  → {0: 'person'}
+                   单类「人形」检测器（只框整个人，不区分头身）。
+                   标 person 而非 head/body，因为模型只框整个人 ——
+                   按双分类解读会让「选头」锁到身体中心，是骗人的。
+
+        nc == 2  → {}
+                   可能是 head/body（PUBG 系），也可能是别的东西。
+                   无法确认时宁可交给兜底并打警告，也不要静默猜错部位。
+
+    这个推断只影响「显示什么模式」，不影响解码（解码靠输出通道数）。
+    """
+    if nc == 1:
+        return {0: "person"}
+    return {}
+
+
 class Detector:
     def __init__(self, model_path: str, imgsz: int = 320) -> None:
         self.model_path = model_path
@@ -104,11 +125,28 @@ class Detector:
         self._input_shape = tuple(self.session.get_inputs()[0].shape)
 
         self.names = self._read_names()
+
+        # 模型没写 names 元数据（导出时没带）→ 按输出通道数推断类别数。
+        # 只处理能确定的情况（nc==1 → person），其余交给下面的双分类兜底。
+        if not self.names:
+            nc = self._infer_nc()
+            inferred = _infer_names_from_nc(nc)
+            if inferred:
+                self.names = inferred
+                log.warn(
+                    f"detector: 模型缺少 names 元数据，按通道数推断 nc={nc} "
+                    f"→ {inferred}（单类模型，只有身体没有头框）"
+                )
+            else:
+                log.warn(
+                    f"detector: 模型缺少 names 元数据，推断 nc={nc} 无法确定类别名"
+                )
+
         self.spec: Optional[ModelSpec] = build_spec(self.names) if self.names else None
         self.model_ver = self._detect_version(self.names)
         self._output_layout = self._detect_layout()
 
-        # 解析不出任何模式（类别名不可读）→ 按双分类兜底
+        # 解析不出任何模式 → 按双分类兜底
         if not self.spec or not self.spec.modes:
             self.spec = _fallback_spec("old")
             log.warn("detector: 类别名无法解析模式，按双分类兜底 (0=head, 1=body)")
@@ -170,17 +208,64 @@ class Detector:
             pass
         return "old"
 
+    def _infer_nc(self) -> int:
+        """从输出形状推断类别数 nc（仅用于「模型没写 names」时补类别名）。
+
+            v8  [1, 4+nc, N] → 通道维在 shape[1]，nc = shape[1] - 4
+            v5  [1, N, 5+nc] → 通道维在 shape[2]，nc = shape[2] - 5
+            v5n [1, N, 4+nc] → 与 v5 同位置，nc = shape[2] - 4
+
+        通道维 = 两者中**较小的那个**（锚点数动辄上千，通道数是个位数）。
+
+        推断不出来返回 0，调用方按「无可用模式」兜底。
+        """
+        try:
+            shape = tuple(self.session.get_outputs()[0].shape)
+            if len(shape) != 3:
+                return 0
+            a, b = shape[1], shape[2]
+            if not (isinstance(a, int) and isinstance(b, int)):
+                return 0
+            if a < b:
+                # [1, C, N] → 通道维是 a
+                return max(0, a - 4)          # v8
+            # [1, N, C] → 通道维是 b
+            return max(0, b - 5)              # v5
+        except Exception:
+            return 0
+
     def _detect_layout(self) -> str:
-        """判断输出是 v8 ([1, 4+nc, N]) 还是 v5 ([1, N, 5+nc])。"""
+        """判断输出布局。
+
+        v8  : [1, 4+nc, N] —— Ultralytics YOLOv8/v11，通道在前，**无 obj 通道**
+        v5  : [1, N, 5+nc] —— YOLOv5 / YOLOX 导出，**含 obj 通道**，分数 = obj × cls
+        v5n : [1, N, 4+nc] —— YOLOv5 系无 obj 导出（少见）
+
+        判定顺序：
+          1. 维度位置：小的是通道维、大的是锚点维 → 区分 v8 与 v5 族
+          2. 通道数 == 4+nc（nc 已知）→ v5n；否则 v5 族一律按 v5 处理
+
+        为什么 v5 族默认按「有 obj」处理：v5n 需要 nc 才能区分，
+        nc 未知时错判成 v5n 会让 obj 通道被当成第 0 类，
+        空白区域的 cls 高值直接变成误检 —— 比少一类危险得多。
+        按 v5 处理的最坏情况只是多一个 obj 门控，不会误检。
+        """
         try:
             out = self.session.get_outputs()[0]
             shape = tuple(out.shape)
             if len(shape) != 3:
                 return "v8"
             a, b = shape[1], shape[2]
-            # 维度小的是通道数（4+nc），大的是锚点数（8400 之类）
-            if isinstance(a, int) and isinstance(b, int):
-                return "v8" if a < b else "v5"
+            if not (isinstance(a, int) and isinstance(b, int)):
+                return "v8"
+            if a < b:
+                return "v8"                      # [1, C, N]，通道维是 a
+            # [1, N, C] → v5 族，通道维是 b
+            c = b
+            nc = len(self.names) if self.names else None
+            if nc is not None and c == 4 + nc:
+                return "v5n"
+            return "v5"
         except Exception:
             pass
         return "v8"
@@ -296,18 +381,27 @@ class Detector:
         """
         side = self.input_size
         h, w = frame.shape[:2]
-        ratio = min(side / w, side / h)
-        new_w = max(1, int(round(w * ratio)))
-        new_h = max(1, int(round(h * ratio)))
 
-        # ---- 快路径：输入已经是 side×side，无需 letterbox ----
-        if new_w == side and new_h == side:
+        # ---- 快路径：原始帧就已经是 side×side，无需缩放和补边 ----
+        #
+        # 条件必须用**原始帧**尺寸（w/h）判断，不能用缩放后的 new_w/new_h。
+        # 历史 bug（2026-12-09）：旧代码判 `new_w == side and new_h == side`，
+        # 这对任何「非正方形帧」都恒成立（缩放到长边后总有一边等于 side），
+        # 于是直接拿未缩放的原始帧送进模型。
+        # 之前所有模型的 input_size 都等于捕获尺寸（320/640），
+        # 该 bug 从未暴露；换上 256×256 输入的模型（wa紫色）后，
+        # 320 帧被原样送入 → ONNX 报维度错误 → 每帧推理失败 → 0 检出。
+        if w == side and h == side:
             src = frame if frame.shape[2] == 3 else cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
             rgb = cv2.cvtColor(src, cv2.COLOR_BGR2RGB)
             blob = rgb.transpose(2, 0, 1).astype(np.float32)
             blob *= (1.0 / 255.0)
             blob = np.ascontiguousarray(blob[None, ...])
-            return blob, ratio, (0.0, 0.0)
+            return blob, 1.0, (0.0, 0.0)
+
+        ratio = min(side / w, side / h)
+        new_w = max(1, int(round(w * ratio)))
+        new_h = max(1, int(round(h * ratio)))
 
         # ---- 慢路径：需要缩放 / 补边 ----
         resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
@@ -327,25 +421,61 @@ class Detector:
         return blob, ratio, (float(left), float(top))
 
     def _decode(self, pred: np.ndarray, conf: float) -> List[Tuple[float, float, float, float, int, float]]:
-        """把原始输出解码成 (x1, y1, x2, y2, cls, score) 候选框。"""
+        """把原始输出解码成 (x1, y1, x2, y2, cls, score) 候选框。
+
+        三种布局（见 _detect_layout）：
+
+            v8  [4+nc, N]  无 obj 通道，cls 本身就是置信度
+            v5  [N, 5+nc]  有 obj 通道，**最终分数 = obj × cls**
+            v5n [N, 4+nc]  无 obj 通道，cls 本身就是置信度
+
+        历史 bug（2026-12-09）：
+            旧代码对 v5 布局执行 `pred[4:].T` 后直接 argmax，
+            等于把 obj 通道也算成一个类别。空白背景上 obj≈0.0005、
+            cls≈0.98，argmax 必然选中 cls 列 → 置信度 0.98 → 满屏误检。
+            实测 wa紫色 纯灰图误检 707 框，和平精英 误检 3 框。
+            obj 是**门控**，只能乘进分数，不能参与 argmax。
+        """
         if pred.ndim == 3:
             pred = pred[0]
 
-        if self._output_layout == "v5":
-            # [N, 5+nc]：cx, cy, w, h, obj, cls...
-            pred = pred.T  # 转成 [5+nc, N] 统一处理
+        layout = self._output_layout
 
-        if pred.shape[0] < 5:
-            return []
-
-        boxes_xywh = pred[:4].T          # [N, 4]
-        cls_scores = pred[4:].T          # [N, nc]
+        if layout == "v8":
+            arr = pred.T                      # [4+nc, N] → [N, 4+nc]
+            if arr.ndim != 2 or arr.shape[1] < 5:
+                return []
+            boxes_xywh = arr[:, :4]
+            cls_scores = arr[:, 4:]
+            obj = None
+        elif layout == "v5n":
+            arr = pred
+            if arr.ndim != 2 or arr.shape[1] < 5:
+                return []
+            boxes_xywh = arr[:, :4]
+            cls_scores = arr[:, 4:]
+            obj = None
+        else:                                  # v5
+            arr = pred
+            if arr.ndim != 2 or arr.shape[1] < 5:
+                return []
+            boxes_xywh = arr[:, :4]
+            if arr.shape[1] >= 6:
+                obj = arr[:, 4]
+                cls_scores = arr[:, 5:]
+            else:
+                # 只有 5 列 = 4 + 单类，没有 obj 通道
+                obj = None
+                cls_scores = arr[:, 4:]
 
         if cls_scores.shape[1] == 0:
             return []
 
         cls_ids = np.argmax(cls_scores, axis=1)
-        scores = cls_scores[np.arange(len(cls_ids)), cls_ids]
+        cls_conf = cls_scores[np.arange(len(cls_ids)), cls_ids]
+
+        # v5 语义：置信度 = obj × cls。obj 只做门控，不参与类别竞争。
+        scores = obj * cls_conf if obj is not None else cls_conf
 
         mask = scores >= conf
         if not np.any(mask):

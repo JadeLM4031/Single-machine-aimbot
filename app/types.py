@@ -51,6 +51,16 @@ class Target:
     # 单独存一份，避免用整体 bbox 宽度去近似。
     head_w: float = 0.0
     body_w: float = 0.0
+    # 头部位置是「模型检测出来的」还是「按人体比例推算的」。
+    #
+    # 单类模型（person）只有一个整个人框，没有头框。为了让打狙能瞄头，
+    # tracker 按解剖比例从整个人框反推头部位置 —— 这是猜的。
+    # True 表示 head 点是推算值，精度远不如真检测：
+    #   - UI 显示「头部(估算)」
+    #   - 下游可以据此收紧平滑（目前未用，留作后续调优）
+    # 注意：has_head 仍为 False（模型确实没检出头），
+    # 所以「头部漏检保持」逻辑不受影响。
+    head_estimated: bool = False
 
     @property
     def center(self) -> Point:

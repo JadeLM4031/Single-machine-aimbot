@@ -1,0 +1,3 @@
+cd E:\Temp\aimbot
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Python "E:\Python\anaconda3\envs\yolo8-demo\python.exe"
+Copy-Item config.json dist\main.dist\config.json -Force

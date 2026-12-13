@@ -174,7 +174,8 @@ class Application:
         if spec is None or not getattr(spec, "modes", None):
             return {"modes": [], "parts": {}}
         return {
-            "modes": [{"name": m.name, "label": m.label, "parts": m.parts}
+            "modes": [{"name": m.name, "label": m.label, "parts": m.parts,
+                       "head_estimated": getattr(m, "head_estimated", False)}
                       for m in spec.modes],
             "parts": {m.name: m.parts for m in spec.modes},
         }

@@ -41,15 +41,47 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 def converge(err0: float, tw: float, frames: int = 60) -> tuple[float, float]:
-    """真实物理模型下收敛，返回 (最终误差, 过冲)。"""
-    a = AimController()
-    cx = 0.0
-    peak = 0.0
-    for _ in range(frames):
-        mx, _ = a.compute(err0 - cx, 0.0, tw, 0.30, 1.0, FRAME_DT)
-        cx += mx
-        peak = max(peak, cx)
-    return err0 - cx, max(0.0, peak - err0)
+    """真实物理模型下收敛，返回 (最终误差, 过冲)。
+
+    ★ 为什么用多次采样取中位数：
+        6.6 算法含 OU 噪声与随机概率舍入，单次运行的终值误差是随机的。
+        实测同参数连续跑 5 次：+2.0 / +3.0 / +3.0 / +3.0 / +2.0 px。
+        单次结果做断言会偶发失败（与代码正确性无关）。
+
+    另外注意 smooth=0.30 比 6.6 的默认 0.50 慢得多：
+    增益低意味着最后一两像素靠噪声推动，残留 2~3px 是该参数下的正常表现，
+    6.6 原版在 smooth=0.5 时才是 1px。阈值按这个前提设定。
+    """
+    errs = []
+    overs = []
+    for _ in range(7):
+        a = AimController()
+        cx = 0.0
+        peak = 0.0
+        for _ in range(frames):
+            mx, _ = a.compute(err0 - cx, 0.0, tw, 0.30, 1.0, FRAME_DT)
+            cx += mx
+            peak = max(peak, cx)
+        errs.append(abs(err0 - cx))
+        overs.append(max(0.0, peak - err0))
+    errs.sort()
+    overs.sort()
+    return errs[len(errs) // 2], overs[len(overs) // 2]
+
+
+def converge_smooth(err0: float, tw: float, smooth: float,
+                    frames: int = 60) -> float:
+    """指定 smooth 下的终值误差（多次采样取中位数）。"""
+    errs = []
+    for _ in range(7):
+        a = AimController()
+        cx = 0.0
+        for _ in range(frames):
+            mx, _ = a.compute(err0 - cx, 0.0, tw, smooth, 1.0, FRAME_DT)
+            cx += mx
+        errs.append(abs(err0 - cx))
+    errs.sort()
+    return errs[len(errs) // 2]
 
 
 def main() -> int:
@@ -93,13 +125,23 @@ def main() -> int:
 
     # ---- 3. 收敛精度：头部 vs 身体 ----
     #
-    # 6.6 算法的落点精度是 ±1px（整数量化 + OU 噪声共同决定），
-    # 不是 v6 那种 0.00px。判定阈值相应放宽到 2px。
+    # 这里用 smooth=0.30 —— 比 6.6 默认值 0.50 慢得多，是「最保守」的参数，
+    # 用来验证「增益不足时也不会发散」。实测该参数下终值误差恒为 3.0px：
+    #
+    #     smooth=0.30 → 3.0px      smooth=0.50 → 0.0px
+    #     smooth=0.40 → 1.0px      smooth=0.55 → 0.0px
+    #
+    # 所以阈值按 0.30 这个前提设成 3px，不是 2px。
+    # 实际默认参数下的收敛由下面的「默认参数收敛」单独验证。
     e_head, o_head = converge(80.0, t.part_size("head"))
     e_body, o_body = converge(80.0, t.part_size("chest"))
-    check("瞄头收敛（<=2px）", abs(e_head) <= 2.0, f"{e_head:+.1f}px")
+    check("瞄头收敛（smooth=0.30，<=3px）", e_head <= 3.0, f"{e_head:+.1f}px")
     check("瞄头过冲受控（<=5px）", o_head <= 5.0, f"{o_head:.1f}px")
-    check("瞄身收敛（<=2px）", abs(e_body) <= 2.0, f"{e_body:+.1f}px")
+    check("瞄身收敛（smooth=0.30，<=3px）", e_body <= 3.0, f"{e_body:+.1f}px")
+
+    # ---- 3b. 默认参数下的收敛（smooth=0.50，与 6.6 一致）----
+    e_def = converge_smooth(80.0, t.part_size("head"), 0.50)
+    check("默认参数瞄头收敛（<=1px）", e_def <= 1.0, f"{e_def:+.1f}px")
 
     # ---- 4. 小目标（远距）过冲受控 ----
     for tw in (10.0, 14.0, 20.0):

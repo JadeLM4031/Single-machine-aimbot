@@ -35,6 +35,15 @@ SUBJECT_RULES: List[Tuple[str, Tuple[str, ...]]] = [
     ("practice", ("bachan", "bachang", "practice", "靶场", "靶子", "靶")),
 ]
 
+# ---- 单类「人形」模型 ----
+# 只框整个人、不区分头身的模型（类别名是 person/player 之类）。
+# 这些类归到 enemy，身体部位来自检测框本身；
+# 头部只能按人体比例估算（见 tracker 的 EST_HEAD_*）。
+#
+# 注意：这里只加 person 系关键词，不动 SUBJECT_RULES，
+# 所以 sjz（diren/direntoubu/...）和 PUBG（head/body）的解析完全不受影响。
+PERSON_RULES: Tuple[str, ...] = ("person", "people", "human", "player", "人物", "人形")
+
 # ---- 部位关键词 → 标准部位名 ----
 # 注意顺序：长词在前，避免 'tou' 抢先匹配掉 'toubu' 之外的情况
 PART_RULES: List[Tuple[str, Tuple[str, ...]]] = [
@@ -64,6 +73,14 @@ class ModeSpec:
     label: str                     # 显示名（敌人 / 队友 / ...）
     head_class: Optional[int]      # 头部类别 id，没有则为 None
     body_class: Optional[int]      # 身体类别 id，没有则为 None
+    # 头部是「模型真的框出来的」还是「按人体比例算出来的」。
+    #
+    # 单类模型（person）只有一个整个人框，没有头框。为了让打狙能瞄头，
+    # 按解剖比例从整个人框反推头部位置 —— 但这是**猜**的，不是检测的。
+    # 标出来是为了：
+    #   1) UI 上显示「头部(估算)」，让用户知道精度不如真检测
+    #   2) 追踪器据此走更保守的平滑参数（估算点噪声更大）
+    head_estimated: bool = False
 
     @property
     def classes(self) -> List[int]:
@@ -72,9 +89,9 @@ class ModeSpec:
 
     @property
     def parts(self) -> List[str]:
-        """该模式可选的瞄准部位（只有模型真有的才列）。"""
+        """该模式可选的瞄准部位。"""
         out = []
-        if self.head_class is not None:
+        if self.head_class is not None or self.head_estimated:
             out.append("head")
         if self.body_class is not None:
             out.append("body")
@@ -131,8 +148,29 @@ def _part_of(cls_name: str) -> Optional[str]:
     return _match(cls_name, PART_RULES)
 
 
+def _subject_of_person(cls_name: str) -> Optional[str]:
+    """人形类（person/player/...）归到 enemy。
+
+    这类模型只框整个人，不区分头身。返回 None 表示不是人形类。
+    """
+    low = str(cls_name).lower()
+    # 含部位词的不算纯人形类（比如 person_head）
+    for _, keywords in PART_RULES:
+        for kw in keywords:
+            if kw in low:
+                return None
+    for kw in PERSON_RULES:
+        if kw in low:
+            return "enemy"
+    return None
+
+
 def _is_body_default(cls_name: str) -> bool:
-    """没有部位词的类（diren/duiyou/xiaobing/daodi/bachan）默认是身体。
+    """没有部位词的类默认是身体。
+
+    包括两类：
+      1. 纯主体类（diren/duiyou/xiaobing/daodi/bachan）
+      2. 人形类（person/player/...）—— 只框整个人，没有头框
 
     这些类名只描述了「谁」，没描述「哪」，在检测模型里它们框的就是整个人。
     """
@@ -142,8 +180,10 @@ def _is_body_default(cls_name: str) -> bool:
         for kw in keywords:
             if kw in low:
                 return False
-    # 必须是已知主体
-    return _match(low, SUBJECT_RULES) is not None
+    # 已知主体，或人形类
+    if _match(low, SUBJECT_RULES) is not None:
+        return True
+    return any(kw in low for kw in PERSON_RULES)
 
 
 def build_spec(names: Dict[int, str]) -> ModelSpec:
@@ -157,6 +197,8 @@ def build_spec(names: Dict[int, str]) -> ModelSpec:
     # 按主体分组：(subject) -> {part: cls_id}
     grouped: Dict[str, Dict[str, int]] = {}
     subjects_seen: List[str] = []
+    # 来自人形类（person/player/...）的主体：头部靠比例推算，不是检测出来的
+    person_subjects: set = set()
 
     for cls_id in sorted(names.keys()):
         raw = names[cls_id]
@@ -201,6 +243,10 @@ def build_spec(names: Dict[int, str]) -> ModelSpec:
                 grouped[subject][part] = int(cls_id)
         if subject not in subjects_seen:
             subjects_seen.append(subject)
+        # 记录该主体是否来自「人形类」（person/player/...）。
+        # 人形类只有一个整个人框，没有独立的头框，头部只能按比例推算。
+        if _subject_of_person(raw) is not None:
+            person_subjects.add(subject)
 
     # 按固定优先级排序，敌人永远排第一
     priority = ["enemy", "teammate", "minion", "downed", "practice"]
@@ -209,11 +255,17 @@ def build_spec(names: Dict[int, str]) -> ModelSpec:
 
     for subject in ordered:
         parts = grouped[subject]
+        # 人形类（person）：模型只有一个整个人框，没有独立头框。
+        # 这里标记 head_estimated=True，让下游知道「头部位置是按比例算的」：
+        #   - parts 里会出现 "head"，但 UI 显示成「头部(估算)」
+        #   - tracker 用更保守的平滑，因为估算点的噪声比检测点大
+        is_person = subject in person_subjects and parts.get("head") is None
         spec.modes.append(ModeSpec(
             name=subject,
             label=MODE_DISPLAY.get(subject, subject),
             head_class=parts.get("head"),
             body_class=parts.get("body"),
+            head_estimated=is_person,
         ))
 
     # 一个模式都没解析出来（比如 COCO 模型）→ 返回空列表，由调用方报错

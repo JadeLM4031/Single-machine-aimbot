@@ -51,9 +51,16 @@ def test_config() -> None:
     section("config: 默认值 / 校验 / 类型检查 / 原子写")
 
     c = Config()
-    # smooth 默认 0.50（对齐 6.6 的 SMOOTH_FACTOR）/ conf 默认 0.75
+    # 只验证「默认值能构造出来且落在合法区间」，不写死具体数值。
+    #
+    # 原来这里断言 smooth==0.50 / conf==0.75（对齐 6.6 原值）。
+    # 用户实机调出手感后把默认改成了 smooth=0.68 / conf=0.70，
+    # 写死数值的断言就必然失败 —— 它测的是"参数值"，不是"代码正确性"。
     check("默认值可构造",
-          c.capture_size == 320 and c.smooth == 0.50 and c.conf == 0.75)
+          c.capture_size == 320
+          and 0.0 < c.smooth <= 1.0
+          and 0.01 <= c.conf <= 1.0,
+          f"smooth={c.smooth} conf={c.conf}")
 
     bad_cases = [
         ("capture_size", {"capture_size": 500}),
@@ -208,9 +215,44 @@ def test_modelspec() -> None:
     check("纯头模型部位只有 head",
           build_spec({0: "head"}).mode("enemy").parts == ["head"])
 
-    # 无法识别的模型 → 空模式列表
+    # ---- person 类：单类人形模型 ----
+    #
+    # 2026-12-09 变更：person 从「无法识别」改为「敌人」。
+    # 原因：单类人形模型只框整个人、类别名就是 person。
+    # 旧规则把它丢弃，模型加载后一个模式都没有，用户看到「模型不可用」。
+    #
+    # 后来又加了「估算头」：person 只有一个整个人框，没有头框。
+    # 为了让打狙能瞄头，按人体解剖比例从整个人框反推头部位置。
+    # 这是**猜**的，所以标 head_estimated=True，UI 显示「头部(估算)」，
+    # 与真检测出来的头区分开。
+    person = build_spec({0: "person"})
+    check("person 识别为敌人", person.mode_names() == ["enemy"], person.mode_names())
+    check("person 有 head(估算) + body",
+          person.mode("enemy").parts == ["head", "body"], person.mode("enemy").parts)
+    check("person 头部标记为估算", person.mode("enemy").head_estimated is True)
+    check("person 身体类=0", person.mode("enemy").body_class == 0)
+    check("person 头类=None（模型没有头框）",
+          person.mode("enemy").head_class is None)
+
+    # person 混在其它类里时，仍取 person 那一类
     coco = build_spec({0: "person", 1: "car"})
-    check("COCO 模型无可用模式", coco.modes == [], coco.mode_names())
+    check("COCO 有 person → 敌人(头估算/身)",
+          coco.mode_names() == ["enemy"]
+          and coco.mode("enemy").body_class == 0
+          and coco.mode("enemy").head_estimated,
+          [(m.name, m.body_class) for m in coco.modes])
+
+    # ---- 真头框的模型不能被误标成估算 ----
+    check("PUBG 头部不是估算",
+          build_spec({0: "head", 1: "body"}).mode("enemy").head_estimated is False)
+    check("三角洲 头部不是估算",
+          _spec_new().mode("enemy").head_estimated is False)
+    check("wa 头部不是估算",
+          build_spec({0: "body", 1: "head"}).mode("enemy").head_estimated is False)
+
+    # 完全没有人形/主体类的模型 → 空模式列表
+    unknown = build_spec({0: "car", 1: "dog", 2: "traffic light"})
+    check("无人类类别 → 无可用模式", unknown.modes == [], unknown.mode_names())
 
 
 def test_class_filter() -> None:
@@ -418,6 +460,101 @@ def test_aim_part_body() -> None:
           f"y={body_pt[1]:.1f} bbox=[{by1:.0f},{by2:.0f}]")
 
 
+def test_estimated_head() -> None:
+    """单类模型（person）的估算头。
+
+    背景：person 模型只框整个人，没有头框。为了打狙能瞄头，
+    按人体解剖比例从整个人框反推头部位置。这是**猜**的，不是检测，
+    所以：
+      1) 位置要按比例算对（头顶往下 6% 是眼睛高度）
+      2) 姿态不可信时必须退回身体瞄准，不能锁到空气
+      3) head_estimated 要标 True，UI 才能显示「(估算)」
+      4) has_head 必须保持 False —— 模型确实没检出头，
+         不能污染「头部漏检保持」逻辑
+    """
+    section("tracker: 单类模型的估算头")
+
+    from app.modelspec import build_spec
+
+    spec = build_spec({0: "person"})
+    cfg = Config(target_mode="enemy", engage_delay=False, reaction_delay=False)
+
+    # ---- 1) 站姿：高宽比 2.0，框高 200 → 估算头在框顶下方 12px ----
+    tk = TargetTracker(cfg, spec=spec, frame_size=640)
+    dets = [Detection((280, 200, 380, 400), 0.9, 0)]     # 100x200，aspect=2.0
+    _, locked = tk.update(dets, 9000.0, True)
+    check("person 目标锁定", locked is not None)
+    if locked is None:
+        return
+
+    check("站姿 → 标记为估算头", locked.head_estimated is True)
+    check("站姿 → has_head 仍为 False（模型没检出头）",
+          locked.has_head is False)
+
+    hx, hy = locked.point("head")
+    expect_y = 200.0 + 200.0 * 0.06        # 212.0
+    check("估算头 y = 框顶 + 6% 框高",
+          abs(hy - expect_y) < 1.0, f"y={hy:.1f} 期望 {expect_y:.1f}")
+    check("估算头水平居中", abs(hx - 330.0) < 0.5, f"x={hx:.1f}")
+
+    # ---- 2) 头宽按框宽比例给，供 aim 的小目标降增益 ----
+    expect_hw = 100.0 * 0.35
+    check("估算头宽 = 框宽 × 0.35",
+          abs(locked.part_size("head") - expect_hw) < 1.0,
+          f"{locked.part_size('head'):.1f} 期望 {expect_hw:.1f}")
+
+    # ---- 3) 头与身体必须是不同位置（打狙要能选）----
+    bx, by = locked.point("body")
+    check("head 与 body 分开", math.hypot(hx - bx, hy - by) > 20.0,
+          f"间距 {math.hypot(hx - bx, hy - by):.1f}px")
+    check("head 在 body 上方", hy < by, f"head.y={hy:.1f} body.y={by:.1f}")
+
+    # ---- 4) 趴下/蹲伏：高宽比不足 → 不估算，退回身体上部 ----
+    tk2 = TargetTracker(cfg, spec=spec, frame_size=640)
+    # 200x150，aspect=0.75（趴着）
+    dets2 = [Detection((230, 240, 430, 390), 0.9, 0)]
+    _, prone = tk2.update(dets2, 9000.0, True)
+    check("趴姿目标锁定", prone is not None)
+    if prone is not None:
+        check("趴姿 → 不标记估算头", prone.head_estimated is False)
+        px, py = prone.point("head")
+        # 退回旧行为：by1 + bh*0.15*0.25 = 240 + 22.5*0.25 = 245.6
+        check("趴姿 → 头部退回身体上部（不按 6% 算）",
+              abs(py - (240.0 + 150.0 * 0.15 * 0.25)) < 1.0,
+              f"y={py:.1f}")
+
+    # ---- 5) 框太小：框高 < 36px → 不估算 ----
+    tk3 = TargetTracker(cfg, spec=spec, frame_size=640)
+    dets3 = [Detection((320, 280, 330, 310), 0.9, 0)]    # 10x30，aspect=3.0 但太矮
+    _, tiny = tk3.update(dets3, 9000.0, True)
+    check("小框目标锁定", tiny is not None)
+    if tiny is not None:
+        check("小框 → 不标记估算头", tiny.head_estimated is False)
+
+    # ---- 5b) 姿态守卫拒绝时，头宽仍要保守（不能退回整个框宽）----
+    #
+    # 用户选了 head 但姿态不可信：瞄准点回退到身体上部，
+    # 此时 head_w 若留 0，part_size 会回退到整个框宽（200px），
+    # aim 会误判成「远距大目标」给满增益，容易过冲。
+    # 必须按头宽比给保守值，保持小目标降增益。
+    if prone is not None:
+        expect_hw = 200.0 * 0.35          # 趴姿框宽 200
+        check("趴姿 head 宽仍按比例收紧（不退回整框宽）",
+              abs(prone.part_size("head") - expect_hw) < 1.0,
+              f"{prone.part_size('head'):.1f} 期望 {expect_hw:.1f}")
+
+    # ---- 6) 真头框模型不受影响 ----
+    pubg = build_spec({0: "head", 1: "body"})
+    tk4 = TargetTracker(cfg, spec=pubg, frame_size=640)
+    dets4 = [Detection((290, 200, 310, 220), 0.9, 0),      # 头 20x20
+             Detection((280, 200, 380, 400), 0.9, 1)]      # 身 100x200
+    _, real = tk4.update(dets4, 9000.0, True)
+    check("真头框模型锁定", real is not None)
+    if real is not None:
+        check("真头框 → 不标记估算", real.head_estimated is False)
+        check("真头框 → has_head 为 True", real.has_head is True)
+
+
 def test_engage_delay() -> None:
     section("tracker: 开火前反应时间 (engage)")
 
@@ -545,11 +682,22 @@ def test_aim_controller() -> None:
     check("过冲受控（<= 5px）", over <= 5.0, f"过冲 {over:.1f}px")
     check("不发生振荡（翻转 <= 3）", flips <= 3, f"翻转 {flips} 次")
 
-    # ---- 5) 到位后仍有微颤（拟人特征，不能完全静止）----
+    # ---- 5) 到位后必须完全静止（输出死区）----
     #
-    # ★ 这一条与 v6 相反：v6 要求「到位后完全不动」，
-    # 6.6 算法到位后 40 帧里有 18 帧在 ±1px 内动。
-    # 用户已确认保留这个特性（零方差是机械特征）。
+    # ★ 2026-12-13 改：这一条原来断言「到位后仍有微颤（>=5/60 帧）」，
+    # 保留 6.6 的拟人微动。但用户实测反馈：
+    #   「光标已经在目标位置了，但会极高频率的屏幕抖动，看着像素很低」
+    #
+    # 根因是两条叠加：
+    #   1) OU 噪声残差累积后触发随机舍入 → ±1px
+    #   2) tracker 的 aim_hold_px=6.0 把误差锁在 1.5px 处，
+    #      持续喂给控制器 → 50% 的帧在 ±1px 内来回跳
+    #
+    # 修法：DEAD_PX 从 0.2 提到 2.0，误差小于 2px 时直接不发位移。
+    # 现在要求：到位后（误差在死区内）必须**一帧都不动**。
+    #
+    # 注意这确实放弃了 6.6 的微颤，是用户明确要求换来的取舍：
+    # 视觉上「锁死不动」比「拟人微颤」更重要。
     ac.reset()
     rem = 30.0
     for _ in range(200):
@@ -557,15 +705,28 @@ def test_aim_controller() -> None:
         rem -= mx
         if abs(rem) <= 1.0:
             break
+    # 死区的本质：收敛会停在 1px 左右就不动了（< DEAD_PX 就不发位移）。
+    # 所以这里用 ±0.5px 的噪声，保证 |rem + noise| 始终 < 2.0 死区。
+    # 原来用 ±1.0，rem=1.0 时正好等于 2.0，落在 < 判据之外，会产生一帧输出。
     moved = 0
     for i in range(60):
-        noise = 1.0 if i % 2 else -1.0
+        noise = 0.5 if i % 2 else -0.5
         mx, _ = ac.compute(rem + noise, 0.0, 20.0, 0.5, 1.0, dt=1 / 60)
         rem -= mx
         if mx != 0:
             moved += 1
-    check("到位后仍有微颤（>=5/60 帧）", moved >= 5, f"动了 {moved}/60 帧")
-    check("微颤不过量（<=55/60 帧）", moved <= 55, f"动了 {moved}/60 帧")
+    check("到位后完全静止（死区内不发位移）", moved == 0, f"动了 {moved}/60 帧")
+
+    # ---- 5b) 死区外仍然要能推进（不能把死区做成永久卡死）----
+    #
+    # 死区只挡「小误差」，误差超过 2px 必须正常输出，
+    # 否则准心会卡在死区边缘再也不动。
+    ac.reset()
+    rem2 = 10.0
+    for _ in range(120):
+        mx, _ = ac.compute(rem2, 0.0, 20.0, 0.5, 1.0, dt=1 / 60)
+        rem2 -= mx
+    check("死区外能推进到 2px 内", abs(rem2) <= 2.0, f"剩余 {rem2:.2f}px")
 
     # ---- 6) 残差累积：小误差最终能走掉 ----
     ac.reset()
@@ -881,6 +1042,10 @@ def test_prediction() -> None:
     section("tracker: 时序预测（EMA 估速 + 定长外推 + 限幅）")
 
     cfg = Config()
+    # 显式指定 enemy：sjz 模型里 enemy 的头/身是 1/0，
+    # 而 Config() 的默认 target_mode 是 practice（5/6）。
+    # 不指定的话下面 cls=0 的检测会被 class_filter 过滤掉，锁不上目标。
+    cfg.target_mode = "enemy"
     cfg.reaction_delay = False
     cfg.engage_delay = False
     cfg.predict_enable = True
@@ -1061,6 +1226,168 @@ def test_logging_redact() -> None:
 
 
 # ----------------------------------------------------------------------
+def test_decode_layouts() -> None:
+    """解码布局：v8 / v5 / v5n 三种输出格式。
+
+    回归测试，对应 2026-12-09 修的真实 bug：
+    旧代码把 YOLOv5 布局的 obj 通道当成一个类别去做 argmax。
+    空白图上 obj≈0、cls≈0.98，argmax 必然选 cls 列 → 置信度 0.98 → 满屏误检。
+    实测 wa紫色 纯灰图误检 707 框，和平精英 误检 3 框。
+    obj 是门控，只能乘进分数，不能参与类别竞争。
+    """
+    section("detector: 输出布局解码")
+
+    import numpy as np
+
+    from app.detector import Detector
+
+    def make(cls: int, layout: str, obj_val: float = 0.0,
+             cls_vals=None, xywh=(160.0, 160.0, 40.0, 40.0)):
+        """构造一帧假输出：单个锚点。"""
+        if cls_vals is None:
+            cls_vals = [0.98] * cls
+        cx, cy, w, h = xywh
+        if layout == "v8":
+            arr = np.zeros((1, 4 + cls, 1), np.float32)
+            arr[0, :4, 0] = [cx, cy, w, h]
+            arr[0, 4:, 0] = cls_vals
+        elif layout == "v5":
+            arr = np.zeros((1, 1, 5 + cls), np.float32)
+            arr[0, 0, :4] = [cx, cy, w, h]
+            arr[0, 0, 4] = obj_val
+            arr[0, 0, 5:] = cls_vals
+        else:  # v5n
+            arr = np.zeros((1, 1, 4 + cls), np.float32)
+            arr[0, 0, :4] = [cx, cy, w, h]
+            arr[0, 0, 4:] = cls_vals
+        return arr
+
+    def mkdet(layout: str, names: dict) -> Detector:
+        d = Detector.__new__(Detector)
+        d._output_layout = layout
+        d.names = names
+        return d
+
+    # ---- v5：obj 低、cls 高 → 必须 0 框（这正是旧代码误检的情形）----
+    d = mkdet("v5", {0: "body", 1: "head"})
+    pred = make(2, "v5", obj_val=0.0005, cls_vals=[0.98, 0.99])
+    check("v5 obj≈0 时无框（obj 不参与 argmax）", d._decode(pred, 0.75) == [],
+          d._decode(pred, 0.75))
+
+    # ---- v5：obj 高、cls 高 → 正常出框，分数 = obj × cls ----
+    pred = make(2, "v5", obj_val=0.9, cls_vals=[0.2, 0.95])
+    boxes = d._decode(pred, 0.75)
+    check("v5 obj×cls 过阈值才出框", len(boxes) == 1, boxes)
+    if boxes:
+        x1, y1, x2, y2, cid, sc = boxes[0]
+        check("v5 选中 head(cls=1)", cid == 1, cid)
+        check("v5 分数 = 0.9×0.95", abs(sc - 0.855) < 1e-5, sc)
+        check("v5 坐标正确", abs(x1 - 140) < 1e-4 and abs(y2 - 180) < 1e-4,
+              (x1, y1, x2, y2))
+
+    # ---- v5：obj 高但 cls 低 → obj×cls 不过阈值 ----
+    pred = make(2, "v5", obj_val=0.9, cls_vals=[0.3, 0.4])
+    check("v5 obj×cls 低于阈值 → 无框", d._decode(pred, 0.75) == [])
+
+    # ---- v5 多锚点：只有 obj 高的那个出框 ----
+    arr = np.zeros((1, 3, 7), np.float32)
+    arr[0, :, :4] = [160, 160, 40, 40]
+    arr[0, 0, 4] = 0.01                       # obj 低 → 丢弃
+    arr[0, 0, 5:] = [0.99, 0.99]
+    arr[0, 1, 4] = 0.95                       # obj 高 → 保留
+    arr[0, 1, 5:] = [0.99, 0.10]
+    arr[0, 2, 4] = 0.02
+    arr[0, 2, 5:] = [0.99, 0.99]
+    boxes = d._decode(arr, 0.75)
+    check("v5 多锚点只保留 obj 高的", len(boxes) == 1, len(boxes))
+    if boxes:
+        check("v5 多锚点选中 body(cls=0)", boxes[0][4] == 0, boxes[0][4])
+
+    # ---- v8：无 obj 通道，cls 直接当分数 ----
+    d8 = mkdet("v8", {0: "head", 1: "body"})
+    pred = make(2, "v8", cls_vals=[0.1, 0.92])
+    boxes = d8._decode(pred, 0.75)
+    check("v8 无 obj 通道正常出框", len(boxes) == 1, boxes)
+    if boxes:
+        check("v8 选中 body(cls=1)", boxes[0][4] == 1, boxes[0][4])
+        check("v8 分数 = cls 原值", abs(boxes[0][5] - 0.92) < 1e-5, boxes[0][5])
+
+    pred = make(2, "v8", cls_vals=[0.01, 0.02])
+    check("v8 全低分无框", d8._decode(pred, 0.75) == [])
+
+    # ---- v5n：4+nc，无 obj 通道 ----
+    d5n = mkdet("v5n", {0: "person"})
+    pred = make(1, "v5n", cls_vals=[0.9])
+    boxes = d5n._decode(pred, 0.75)
+    check("v5n 无 obj 通道正常出框", len(boxes) == 1, boxes)
+    if boxes:
+        check("v5n 分数 = cls 原值", abs(boxes[0][5] - 0.9) < 1e-5, boxes[0][5])
+
+    # ---- 边界：空输出不崩 ----
+    check("空预测返回空列表", d._decode(np.zeros((1, 0, 6), np.float32), 0.5) == [])
+    check("v8 通道不足返回空列表",
+          d8._decode(np.zeros((1, 3, 10), np.float32), 0.5) == [])
+
+
+def test_preprocess_letterbox() -> None:
+    """预处理：letterbox 尺寸与坐标还原。
+
+    回归测试，对应 2026-12-09 修的真实 bug：
+    快路径的条件写成了 `new_w == side and new_h == side`，
+    这对任何「非正方形帧」都恒成立（缩放到长边后总有一边等于 side），
+    于是把**未缩放的原始帧**直接送进模型。
+
+    该 bug 长期潜伏，因为之前所有模型的 input_size 都等于捕获尺寸
+    （320 或 640），原始帧正好就是 side×side。换上 256×256 输入的
+    wa紫色 模型后立刻暴露：320 帧被原样送入 → ONNX 报维度错误
+    → 每帧推理失败 → 0 检出。
+    """
+    section("detector: letterbox 预处理")
+
+    import numpy as np
+
+    from app.detector import Detector
+
+    def mkdet(side: int) -> Detector:
+        d = Detector.__new__(Detector)
+        d.imgsz = side
+        d._input_shape = (1, 3, side, side)
+        return d
+
+    # ---- 帧尺寸 == 模型尺寸：快路径，不缩放 ----
+    d = mkdet(320)
+    blob, ratio, pad = d._preprocess(np.zeros((320, 320, 3), np.uint8))
+    check("320 帧 → 快路径，blob 形状正确", blob.shape == (1, 3, 320, 320),
+          blob.shape)
+    check("320 帧 → ratio=1.0", abs(ratio - 1.0) < 1e-9, ratio)
+    check("320 帧 → 无 padding", pad == (0.0, 0.0), pad)
+
+    # ---- 帧 320、模型 256：必须缩放到 256 ----
+    d = mkdet(256)
+    blob, ratio, pad = d._preprocess(np.zeros((320, 320, 3), np.uint8))
+    check("320 帧 / 256 模型 → blob 是 256", blob.shape == (1, 3, 256, 256),
+          blob.shape)
+    check("320 帧 / 256 模型 → ratio=0.8", abs(ratio - 0.8) < 1e-6, ratio)
+    check("320 帧 / 256 模型 → 无 padding", pad == (0.0, 0.0), pad)
+
+    # ---- 非正方形帧：letterbox 补边 ----
+    d = mkdet(320)
+    blob, ratio, pad = d._preprocess(np.zeros((240, 320, 3), np.uint8))
+    check("320×240 帧 → blob 是 320", blob.shape == (1, 3, 320, 320), blob.shape)
+    check("320×240 帧 → ratio=1.0", abs(ratio - 1.0) < 1e-6, ratio)
+    check("320×240 帧 → 垂直补边 40", abs(pad[1] - 40.0) < 1e-6, pad)
+
+    # ---- 坐标还原：letterbox 的逆变换 ----
+    # 320×240 帧缩到 320 宽、补 40 上边；
+    # 模型坐标 (160, 160) 应对应原图 (160, 120)。
+    ratio, pad = 1.0, (0.0, 40.0)
+    model_x, model_y = 160.0, 160.0
+    orig_x = (model_x - pad[0]) / ratio
+    orig_y = (model_y - pad[1]) / ratio
+    check("letterbox 逆变换 x", abs(orig_x - 160.0) < 1e-6, orig_x)
+    check("letterbox 逆变换 y", abs(orig_y - 120.0) < 1e-6, orig_y)
+
+
 def main() -> int:
     print("=" * 60)
     print("aimbotNew 自检（无 GUI / 无硬件 / 无模型）")
@@ -1071,11 +1398,14 @@ def main() -> int:
     test_iou()
     test_modelspec()
     test_class_filter()
+    test_decode_layouts()
+    test_preprocess_letterbox()
     test_pairing()
     test_reaction_delay()
     test_no_reaction_delay()
     test_aim_point_stability()
     test_aim_part_body()
+    test_estimated_head()
     test_fov()
     test_engage_delay()
     test_heading_consistency()

@@ -39,7 +39,9 @@ class Config:
     # 模式与部位完全由模型类别名推导，没有「手动指定版本」的开关。
     model_path: str = ""
     imgsz: int = 320
-    conf: float = 0.75
+    conf: float = 0.70
+    # 默认目标模式：enemy。
+    # 用户实测后改成 enemy（敌人），配合 和平精英.onnx 使用。
     target_mode: str = "enemy"
 
     # ---- 瞄准 ----
@@ -50,21 +52,28 @@ class Config:
     #
     # 调到 0.6 → 到位快一倍（217~300ms），但过冲升到 3px；
     # 调到 0.45 → 更稳，但明显变慢。
-    # 建议 0.45~0.55，超出这个范围手感会偏离 6.6。
-    smooth: float = 0.50
+    #
+    # ★ 当前默认 0.68 是用户实机调出来的值，比 6.6 原值快不少。
+    #   代价是过冲会明显大于 1px（实测 0.6 时已 3px，0.68 更高）。
+    #   用户已知晓并选择这个手感，不要再改回去。
+    smooth: float = 0.68
     speed: float = 1.0
     aim_part: str = "head"
-    trigger_key: str = "right_mouse"
-    fov: float = 120.0
+    # 默认触发键：xbutton2（鼠标侧键）。
+    # 用侧键而不是右键：右键在游戏里通常是开镜，冲突；
+    # 侧键平时不用，按住即锁，松开即停，不会误触。
+    trigger_key: str = "xbutton2"
+    fov: float = 130.0
 
     # ---- 时序预测（通用，不做弹道/下坠）----
     # lead_ms: 从「画面这一帧」到「位移真正生效」的链路延迟。
-    #          实测最优 30ms（300px/s 横移稳态误差 0.74px）。
+    #          6.6 实测最优 30ms（300px/s 横移稳态误差 0.74px）；
+    #          当前默认 49ms 是用户实机调出的值，链路延迟比 6.6 环境更大。
     # lead_deadband: 速度低于此值视为静止，不外推（防抖）
     # max_lead_px: 外推量绝对上限（还会按部位宽度自适应收紧）
     # predict_alpha: EMA 速度估计的平滑系数
     predict_enable: bool = True
-    lead_ms: int = 30
+    lead_ms: int = 49
     lead_deadband: float = 12.0
     max_lead_px: float = 28.0
     predict_alpha: float = 0.25
@@ -205,17 +214,36 @@ class Config:
             return p
         return os.path.normpath(os.path.join(PROJECT_ROOT, p))
 
+    # 自动挑选时的优先模型（按顺序找第一个存在的）。
+    # 用户当前主力是 和平精英.onnx（头/身两类，实测最准），所以排第一；
+    # 找不到才退回「按文件名排序取第一个」。
+    AUTO_MODEL_PREFER = (
+        "和平精英.onnx",
+        "sjz_bb_260305_v11s_320.onnx",
+        "wa紫色.onnx",
+        "PUBGV8_5w.onnx",
+    )
+
     @staticmethod
     def _auto_model_path() -> str:
-        """models/ 下第一个 .onnx；没有就返回空串（上层当「无可用模式」处理）。"""
+        """models/ 下的 .onnx。
+
+        先按 AUTO_MODEL_PREFER 的顺序找，找到就用；
+        都不存在时退回「按文件名排序取第一个」；
+        一个都没有返回空串（上层当「无可用模式」处理）。
+        """
         d = os.path.join(PROJECT_ROOT, "models")
         try:
-            for name in sorted(os.listdir(d)):
-                if name.lower().endswith(".onnx"):
-                    return os.path.join(d, name)
+            present = {n.lower(): n for n in os.listdir(d)
+                       if n.lower().endswith(".onnx")}
         except OSError:
-            pass
-        return ""
+            return ""
+        if not present:
+            return ""
+        for want in Config.AUTO_MODEL_PREFER:
+            if want.lower() in present:
+                return os.path.join(d, present[want.lower()])
+        return os.path.join(d, sorted(present.values())[0])
 
     @classmethod
     def load(cls, path: Optional[str] = None) -> "Config":

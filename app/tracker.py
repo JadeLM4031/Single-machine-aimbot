@@ -78,6 +78,42 @@ HEAD_CORRECT_GAIN = 0.70
 # 落在脖子附近，选「身体」几乎和选「头」没区别（用户实测反馈过）。
 BODY_AIM_RATIO = 0.35
 
+# ---- 估算头部（单类模型专用）------------------------------------------
+#
+# 背景：person 类模型只框整个人，没有头框。为了打狙能瞄头，按人体解剖
+# 比例从整个人框反推头部位置。这是**猜**，不是检测，精度远不如真头框。
+#
+# 成年人站立时的头身比（从框顶往下，占框高比例）：
+#     头顶        0.000
+#     眼睛        0.060
+#     下巴/头底   0.125
+#     肩线        0.180
+#
+# 取 0.06 作为瞄准点（眼睛高度）：爆头判定区通常覆盖眉骨到鼻尖，
+# 眼睛高度是命中率最高的位置。0.125 是头底，再往下就是脖子。
+EST_HEAD_RATIO = 0.06
+
+# 估算头的宽度（占身体框宽的比例）。人体头宽约为肩宽的 1/3，
+# 而肩宽约等于框宽，所以头宽 ≈ 0.33 × 框宽。取 0.35 稍宽一点，
+# 因为 aim 的 precision 因子用它做小目标降增益，宁可略宽不要过窄。
+EST_HEAD_W_RATIO = 0.35
+
+# ---- 姿态守卫 ---------------------------------------------------------
+#
+# 只有「站立/半蹲」姿态下，头才在框顶往下 6% 的位置。
+# 以下情况比例失效，宁可退回身体瞄准，也不要锁到空气：
+#
+#   趴下 / 蹲伏 / 只露上半身 → 框变得很扁（h/w 小）
+#   全身拉得很长（第三人称远距离）→ 比例仍成立，可以放行
+#
+# 用高宽比判定：站立的人 h/w 通常 > 1.6，蹲着约 1.0~1.4，
+# 趴着 < 0.8。取 1.30 作为下限，低于它不估算头。
+EST_HEAD_MIN_ASPECT = 1.30
+
+# 框太小的时候比例推算误差会被放大（框高 30px 时 6% 只有 1.8px，
+# 框的 ±2px 噪声就能让头点偏到脖子）。低于这个高度不估算。
+EST_HEAD_MIN_H = 36.0
+
 
 def class_filter(spec: Optional[ModelSpec], target_mode: str) -> List[int]:
     """给检测器用的类别过滤列表。
@@ -746,6 +782,9 @@ class TargetTracker:
 
     def _build(self, head: Optional[Detection], body: Optional[Detection]) -> Target:
         tid = self._allocate_tid()
+        # 估算头宽度，只有「纯身体框 + 姿态可信」时才 > 0。
+        # 其余分支保持 0，表示头部位置不是推算出来的。
+        est_head_w = 0.0
         if head is not None and body is not None:
             hx1, hy1, hx2, hy2 = head.box
             bx1, by1, bx2, by2 = body.box
@@ -828,20 +867,56 @@ class TargetTracker:
             assert body is not None
             bx1, by1, bx2, by2 = body.box
             bcx = (bx1 + bx2) * 0.5
+            bw = max(1.0, bx2 - bx1)
             bh = max(1.0, by2 - by1)
             est = bh * 0.15
             bbox = body.box
-            aim = (bcx, by1 + est * 0.25)
-            neck = (bcx, by1 + est * 1.20)
             chest = (bcx, by1 + (by2 - by1) * BODY_AIM_RATIO)
             conf = body.conf
+
+            # ---- 按人体比例推算头部 ----
+            #
+            # 只在姿态可信时估算，否则退回身体瞄准：
+            #   1) 高宽比 >= EST_HEAD_MIN_ASPECT —— 站姿/半蹲才符合 0.06 的头身比
+            #      趴下、蹲伏、只露上半身时框很扁，按比例算出来的「头」
+            #      会落在框外或肩上，锁过去就是打空气。
+            #   2) 框高 >= EST_HEAD_MIN_H —— 框太小时 6% 只有一两个像素，
+            #      框本身 ±2px 的噪声就能把头点推到脖子上。
+            #
+            # 不满足时 aim 回退到身体上部（旧行为），has_head 仍为 False，
+            # 下游的「头部保持」逻辑完全不受影响。
+            aspect = bh / bw if bw > 0 else 0.0
+            can_estimate = (aspect >= EST_HEAD_MIN_ASPECT
+                            and bh >= EST_HEAD_MIN_H)
+            if can_estimate:
+                aim = (bcx, by1 + bh * EST_HEAD_RATIO)
+                neck = (bcx, by1 + bh * 0.125)
+                est_head_w = max(1.0, bw * EST_HEAD_W_RATIO)
+            else:
+                aim = (bcx, by1 + est * 0.25)
+                neck = (bcx, by1 + est * 1.20)
             has_head = False
 
         x1, y1, x2, y2 = bbox
         # 各部位自身的宽度，供 aim 的精度因子使用。
         # 不能用整体 bbox 宽度近似：瞄头时头只有 20px，用 40px 的整体宽度
         # 会让 precision 因子从 0.69 变成 0.87，防过冲保护被削弱。
-        head_w = float(max(1.0, (head.box[2] - head.box[0]))) if head is not None else 0.0
+        if head is not None:
+            head_w = float(max(1.0, (head.box[2] - head.box[0])))
+        elif est_head_w > 0.0:
+            # 估算头：用「框宽 × 头宽比」当作头宽，
+            # 让 aim 的小目标降增益照常生效（否则会当成大目标，容易过冲）
+            head_w = float(est_head_w)
+        elif body is not None:
+            # 纯身体框 + 姿态守卫拒绝估算（趴/蹲/框太小）。
+            # 此时用户若仍选 head，瞄准点回退到身体上部，
+            # 但头宽不能留 0 —— 0 会让 part_size 回退到整个框宽（可能 200px），
+            # aim 误判成「远距大目标」，增益给满，容易过冲。
+            # 按头宽比给一个保守值，保持小目标降增益。
+            bw_ = max(1.0, body.box[2] - body.box[0])
+            head_w = float(max(1.0, bw_ * EST_HEAD_W_RATIO))
+        else:
+            head_w = 0.0
         body_w = float(max(1.0, (body.box[2] - body.box[0]))) if body is not None else 0.0
         return Target(
             tid=tid,
@@ -854,6 +929,7 @@ class TargetTracker:
             has_head=has_head,
             head_w=head_w,
             body_w=body_w,
+            head_estimated=bool(est_head_w > 0.0),
         )
 
     # ------------------------------------------------------------------
@@ -1068,6 +1144,7 @@ class TargetTracker:
             has_head=t.has_head,
             head_w=t.head_w,
             body_w=t.body_w,
+            head_estimated=t.head_estimated,
         )
 
     def _start_lock_session(self, target: Target, now: float) -> None:
@@ -1107,6 +1184,7 @@ class TargetTracker:
             has_head=True,
             head_w=float(hw),
             body_w=cur.body_w,
+            head_estimated=cur.head_estimated,
         )
 
     def _drop_lock(self, now: float) -> None:

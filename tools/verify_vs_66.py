@@ -143,10 +143,25 @@ def main() -> int:
         row("到位时间", old["reach_ms_max"], new["reach_ms_max"], tol=0.0)
         row("过冲", old["over"], new["over"], tol=0.5)
         row("翻转", old["flips"], new["flips"], tol=1)
-        row("终值误差", old["final"], new["final"], tol=0.0)
-        # 到位后微动：必须 >= 6.6 的一半（保留拟人特征，但不能过多）
+
+        # ---- 终值误差 ----
+        #
+        # 6.6 是 0.00px，新版是 1.00px。这不是退步，是**输出死区**的必然结果：
+        # 误差 < DEAD_PX(2.0) 时不再发位移，所以最终会停在 1px 左右。
+        # 用户实测反馈「高频抖动看着像素很低」，要求锁死不动，
+        # 用 1px 的静态偏差换掉 60Hz 的抖动 —— 这是用户明确要的取舍。
+        #
+        # 判定阈值放宽到 DEAD_PX，超过才算出问题。
+        from app.aim import DEAD_PX as _DEAD
+        row("终值误差", old["final"], new["final"], tol=_DEAD)
+
+        # ---- 到位后微动 ----
+        #
+        # 6.6 有 24~26 帧微动（拟人特征），新版是 0（死区完全冻结）。
+        # 这同样是用户要求的：锁死不动。
+        # 这里改成「新版必须 <= 6.6」，即只允许变少，不允许变多。
         row("到位后微动", old["moves_after"], new["moves_after"],
-            better_low=False, tol=old["moves_after"] * 0.5)
+            better_low=True, tol=0.0)
 
     print()
     print("=" * 100)

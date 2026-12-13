@@ -14,6 +14,8 @@ from app.detector import Detector   # noqa: E402
 MODELS = [
     ("PUBGV8_5w.onnx", "敌人(head/body)"),
     ("sjz_bb_260305_v11s_320.onnx", "敌人(head/body) 队友(body) 小兵(body) 倒地(body) 靶场(head/body)"),
+    ("wa紫色.onnx", "敌人(head/body)"),
+    ("和平精英.onnx", "敌人(head/body)"),
 ]
 
 print("=" * 70)

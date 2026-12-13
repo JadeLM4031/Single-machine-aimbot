@@ -553,6 +553,11 @@ class MainWindow(QMainWindow):
         modes = caps["modes"]
         self._mode_values = [m["name"] for m in modes]
         self._mode_parts = {m["name"]: m["parts"] for m in modes}
+        # 哪些模式的「头」是按人体比例推算的（单类 person 模型）。
+        # 用于把下拉项显示成「头部(估算)」，提醒用户精度不如真检测。
+        self._mode_head_estimated = {
+            m["name"]: bool(m.get("head_estimated", False)) for m in modes
+        }
 
         # 当前模式不存在就回退到第一个
         current_mode = self.cfg.target_mode
@@ -572,11 +577,13 @@ class MainWindow(QMainWindow):
     def _apply_parts_for_mode(self, mode_name: str) -> None:
         parts = getattr(self, "_mode_parts", {}).get(mode_name, [])
         self._part_values = list(parts)
+        head_est = getattr(self, "_mode_head_estimated", {}).get(mode_name, False)
 
         self.combo_part.blockSignals(True)
         self.combo_part.clear()
         if parts:
-            self.combo_part.addItems([PART_DISPLAY.get(p, p) for p in parts])
+            self.combo_part.addItems(
+                [self._part_label(p, head_est) for p in parts])
             # 当前部位不在该模式支持范围内 → 回退到第一个
             cur = self.cfg.aim_part
             if cur not in parts:
@@ -588,6 +595,19 @@ class MainWindow(QMainWindow):
         else:
             self.combo_part.setEnabled(False)
         self.combo_part.blockSignals(False)
+
+    @staticmethod
+    def _part_label(part: str, head_estimated: bool) -> str:
+        """部位下拉框的显示名。
+
+        头部是「按人体比例推算」的时候加 (估算) 后缀：
+        单类 person 模型没有头框，这个位置是算出来的，不是检测出来的，
+        必须让用户看得见差别 —— 否则会以为精度和真头框一样。
+        """
+        label = PART_DISPLAY.get(part, part)
+        if part == "head" and head_estimated:
+            label += "(估算)"
+        return label
 
     # ---- 显示器枚举 ----
     def _refresh_monitors(self) -> None:
