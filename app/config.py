@@ -18,7 +18,17 @@ from typing import Any, Dict, Optional
 # 项目根目录（本文件在 <root>/app/config.py）
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-TRIGGER_KEYS = ("right_mouse", "ctrl", "shift", "alt", "xbutton1", "xbutton2")
+# 可选的触发热键。
+#
+# 2026-12-14 精简为 4 个：侧键1 / 侧键2 / Ctrl / 右键。
+#   · 侧键 1/2  —— 鼠标经过 KMBox，盒子能直接读到，最稳
+#   · 右键       —— 同样经过盒子；注意游戏里常被用作开镜，慎用
+#   · Ctrl       —— 键盘直插电脑，盒子读不到，走本地 GetAsyncKeyState
+#                   （见 output.py 的 _host_key_down 分支）
+#
+# 移除了 shift / alt：
+#   它们和 ctrl 一样是键盘键，但用户不需要，留着只会让 UI 多两个无效选项。
+TRIGGER_KEYS = ("xbutton1", "xbutton2", "ctrl", "right_mouse")
 AIM_PARTS = ("head", "body")
 TARGET_MODES = ("enemy", "teammate", "minion", "downed", "practice")
 CAPTURE_SIZES = (320, 640)

@@ -23,11 +23,14 @@ class RuntimeState:
         self._ctl: Dict[str, Any] = {
             "master_enabled": True,
             "aim_part": "head",
-            "trigger_key": "right_mouse",
-            "fov": 120.0,
-            "smooth": 0.60,
+            # 与 config.py 的默认值保持一致。
+            # 这些是「config 尚未加载完」时的初始值，不一致会导致
+            # 启动瞬间用错参数（曾经 smooth 写 0.60 而 config 是 0.50）。
+            "trigger_key": "xbutton2",
+            "fov": 130.0,
+            "smooth": 0.68,
             "speed": 1.0,
-            "conf": 0.75,
+            "conf": 0.70,
             "target_mode": "enemy",
             "preview": True,
             "show_boxes": True,

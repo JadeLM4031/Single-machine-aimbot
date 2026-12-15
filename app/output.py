@@ -37,14 +37,38 @@ from . import logging as log
 #     只是时间上被压缩 —— 准心位置不会丢，只是那几毫秒的细分被合并。
 QMAX = 64
 
+# 触发键 → 盒子读取函数。
+#
+# 只放**经过盒子**的按键：鼠标的左右键和侧键。
+# 这些信号物理上穿过 KMBox，盒子能直接看到，读取最可靠。
 KEY_TO_BOX = {
     "right_mouse": "isdown_right",
-    "ctrl": "isdown_keyboard:224",
-    "shift": "isdown_keyboard:225",
-    "alt": "isdown_keyboard:226",
     "xbutton1": "isdown_side1",
     "xbutton2": "isdown_side2",
 }
+
+# 键盘键 → 本地读取。
+#
+# ★ 为什么键盘不走盒子：
+#   用户的键盘直插电脑，按键信号根本不经过 KMBox，盒子永远回答「没按」。
+#   实测 isdown_keyboard() 对 VK(17) / HID(224) 等所有候选码都返回 -1 或 0。
+#   所以键盘只能问 Windows 本身：GetAsyncKeyState。
+#
+# ★ 为什么这不影响 bypass 模式：
+#   bypass 只关掉盒子的「主动注入」，不影响盒子监听鼠标。
+#   键盘本来就绕开盒子，读它用的是系统 API，与盒子无关。
+KEY_TO_HOST = {
+    "ctrl": 0x11,       # VK_CONTROL
+}
+
+# 键盘轮询间隔（秒）。
+#
+# 50ms 是权衡结果：
+#   · 太小（如每帧 16ms）→ 高频轮询键盘，是反作弊会统计的异常特征
+#   · 太大（如 200ms）  → 按下后要等近 0.2 秒才触发，手感明显迟滞
+#   · 50ms             → 最坏延迟 50ms，按住即锁的场景完全无感，
+#                        调用量从 60Hz 降到 20Hz
+HOST_POLL_INTERVAL = 0.05
 
 
 class KmBoxNet:
@@ -63,6 +87,9 @@ class KmBoxNet:
         self._dropped = 0
         self._merged = 0
         self._km = None
+        # 键盘触发键的本地轮询缓存（见 is_down 的说明）
+        self._host_poll_ts = 0.0
+        self._host_state = False
 
     # ------------------------------------------------------------------
     @property
@@ -195,8 +222,33 @@ class KmBoxNet:
 
     # ------------------------------------------------------------------
     def is_down(self, key: str) -> bool:
-        """从盒子读按键状态。失败一律视为未按下。"""
-        if not self._ready or self._km is None:
+        """读触发键状态。
+
+        两条路径：
+          · 鼠标键（左/右/侧键）→ 问盒子。信号物理经过 KMBox，最可靠。
+          · 键盘键（Ctrl）     → 问 Windows。键盘直插电脑，盒子看不到。
+
+        ★ 键盘为什么要降频轮询：
+            这是每帧（60Hz）调用的函数，如果每次都走 GetAsyncKeyState，
+            就是「持续高频轮询键盘」—— 这是反作弊会统计的异常特征。
+            改成每 50ms 查一次并缓存，调用量降到 20Hz。
+            「按住才锁」这个场景对 50ms 延迟完全无感，
+            但能把这个特征压下去。
+        """
+        if not self._ready:
+            return False
+
+        # ---- 键盘键：本地读取（带降频缓存）----
+        vk = KEY_TO_HOST.get(key)
+        if vk is not None:
+            now = time.perf_counter()
+            if now - self._host_poll_ts >= HOST_POLL_INTERVAL:
+                self._host_poll_ts = now
+                self._host_state = _vk_down(vk)
+            return self._host_state
+
+        # ---- 鼠标键：从盒子读 ----
+        if self._km is None:
             return False
         spec = KEY_TO_BOX.get(key)
         if spec is None:
@@ -314,12 +366,23 @@ _VK_MAP = {
 
 
 def _host_key_down(key: str) -> bool:
-    """读本地键盘状态（仅模拟模式使用）。"""
+    """按「键名」读本地键盘状态（模拟模式用）。"""
     vk = _VK_MAP.get(key)
     if vk is None:
         return False
+    return _vk_down(vk)
+
+
+def _vk_down(vk: int) -> bool:
+    """按 VK 码读本地键盘状态。
+
+    用于 KMBox 模式下读取「直插电脑的键盘」：
+    键盘不经过盒子，盒子看不到，只能问 Windows。
+
+    GetAsyncKeyState 的最高位（0x8000）表示「当前按着」。
+    """
     try:
-        return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+        return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
     except Exception:
         return False
 

@@ -50,8 +50,10 @@ from app.runtime import RuntimeState
 from ui import dialogs, theme
 from ui.preview import PreviewWidget
 
-TRIGGER_LABELS = ["鼠标右键", "Ctrl", "Shift", "Alt", "鼠标侧键1", "鼠标侧键2"]
-TRIGGER_VALUES = ["right_mouse", "ctrl", "shift", "alt", "xbutton1", "xbutton2"]
+# 触发键下拉框：顺序与 config.TRIGGER_KEYS 一致（2026-12-14 精简为 4 个）。
+# 侧键排前面 —— 它们经过 KMBox，读取最稳；右键在游戏里常被开镜占用。
+TRIGGER_LABELS = ["鼠标侧键1", "鼠标侧键2", "Ctrl", "鼠标右键"]
+TRIGGER_VALUES = ["xbutton1", "xbutton2", "ctrl", "right_mouse"]
 
 
 class _LogBridge(QObject):
